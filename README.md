@@ -165,7 +165,7 @@ flowchart TB
 | Real-time | [Socket.io](https://socket.io) |
 | Database | PostgreSQL, Prisma, pgvector |
 | Queue & Cache | Redis, BullMQ |
-| AI | Embeddings model + LLM API |
+| AI | OpenAI API (Phase 2) → custom trained model (Phase 3) |
 | Auth | JWT (`httpOnly` cookies), Google OAuth |
 | Validation & Security | Zod, Helmet, rate limiting |
 | Testing | Vitest or Jest, k6 (load testing) |
@@ -217,17 +217,13 @@ Interview talking points and correctness guarantees baked into the design:
 
 ## Build Plan
 
-| Phase | Scope | Estimated Time |
+| Phase | Scope | Goal |
 | --- | --- | --- |
-| 1 | Auth (email/password + Google OAuth), workspaces, roles, invites | 2–3 weeks |
-| 2 | Tasks, board flow, nested pages, comments, notifications & real-time updates | 2 weeks |
-| 3 | Unified document upload and background processing (BullMQ + Redis) | 2 weeks |
-| 4 | Embeddings, pgvector search, cited RAG answers | 2–3 weeks |
-| 5 | Load testing (k6), deployment, README with measured benchmarks | 2 weeks |
+| **Phase 1: TeamSync Only** | Auth (email/password + Google OAuth), workspaces, roles, invites, tasks, board flow, nested pages, comments, notifications & real-time updates (no IntelliDocs yet) | Ship a rock-solid collaboration platform first |
+| **Phase 2: IntelliDocs (OpenAI API)** | Unified document upload, background processing (BullMQ + Redis), OpenAI embeddings, `pgvector` search, cited RAG answers with `"I don't know"` fallback | Add reliable, grounded AI Q&A quickly using a proven API |
+| **Phase 3: Custom AI Model** | Replace the OpenAI API with our own trained/fine-tuned model for IntelliDocs, benchmark quality, citation accuracy & latency against Phase 2 | Own the full AI pipeline end to end |
 
-**Total:** ~10–12 weeks at ~2 hours/day.
-
-> **Version 1 (ship first):** Auth, workspaces, roles, unified document upload, cited answers, and deployment. Add tasks, nested pages, and live collaboration updates once V1 is live.
+> **Rule of thumb:** Finish and test each phase before moving to the next. That way every layer is solid, understood, and measurable (e.g., comparing Phase 3's custom model directly against Phase 2's OpenAI baseline).
 
 ---
 
@@ -257,3 +253,55 @@ Interview talking points and correctness guarantees baked into the design:
 ## Why I Built This
 
 I wanted a project where the hard part is **correctness**, not just screens: permissions that can't leak, concurrent edits that don't collide, invite flows that can't be abused, and AI answers that can be verified directly against their sources.
+
+
+---
+
+## Build Log (Day-wise — Simple Hinglish)
+
+Yahan har commit ke baad likhenge ki **kya kiya aur kyu kiya**, taaki future mein jab agla project banao to ye log ek simple guide ki tarah kaam aaye.
+
+### Day 1 — Backend Setup, Neon PostgreSQL & Prisma User Model (2026-12-26)
+
+**Phase:** Phase 1 — TeamSync
+
+#### Kya kiya aur kyu kiya?
+- **Project ko 3 Phases mein divide kiya:**
+  - *Phase 1:* Sirf TeamSync (Auth, Teams, Tasks).
+  - *Phase 2:* IntelliDocs (OpenAI API ke saath RAG).
+  - *Phase 3:* Apna khud ka trained model.
+  - **Kyu?** Ek saath sab banane se confusion hota hai. Pehle ek chhota solid base banta hai, aur Phase 2 se humein comparison baseline bhi mil jata hai.
+- **Express server banaya (`express`, `dotenv`, `nodemon`) aur 2 alag files rakhi:**
+  - `src/app.js` — routes aur middleware (`express.json()`, `express.urlencoded()`) yahan rahenge.
+  - `server.js` — sirf `.env` load karta hai, DB connect karta hai aur port `3000` par server start karta hai.
+  - **Kyu?** Code clean rehta hai. Baad mein Socket.io ya testing add karna bahut aasaan ho jata hai.
+- **`.gitignore` aur `.env.example` banaya:**
+  - `.gitignore` mein `node_modules/` aur `.env` rakhe — taaki heavy packages aur secret keys (DB password, `JWT_SECRET`) galti se GitHub par push na hon.
+  - `.env.example` mein sirf khali variable names rakhe — taaki dusron ko pata rahe kaunsi `.env` keys chahiye.
+- **`src/config/config.js` banaya:**
+  - Saari `.env` values ek hi jagah rakhi aur check lagaya (`if (!process.env.NEON_URI) throw ...`).
+  - **Kyu?** Agar `.env` load na ho to confuse hone ke bajaye turant clear error mil jata hai.
+- **MongoDB hata kar Neon (PostgreSQL) lagaya:**
+  - **Kyu?** Phase 2 mein `pgvector` chahiye (AI embeddings store aur search karne ke liye), jo PostgreSQL mein built-in support karta hai.
+- **Prisma ORM v6 setup kiya (`prisma/schema.prisma`) aur `User` model (`users` table) banaya:**
+  - **Prisma 6 kyu?** Ye plain JavaScript/CommonJS (`require`) ke saath bina extra TypeScript ya driver-adapter setup ke seedha kaam karta hai — beginners ke liye best!
+  - **`User` table ke fields kyu aise rakhe:**
+    - `id` (`uuid`) — har user ki unique ID apne aap generate hogi.
+    - `email` (`@unique`) — ek email se duplicate account nahi ban sakega.
+    - `passwordHash?` aur `googleId?` — dono optional (`?`) hain taaki Google se login karne wale ko password na dena pade, aur **same email se Google + password dono ek hi account mein link** ho sakein.
+    - `emailVerified` — OTP verify hone ke baad hi `true` hoga.
+    - `failedLoginAttempts` aur `lockedUntil` — galat password bar-bar try karne (brute-force attack) se account lock karne ke liye.
+    - `createdAt` / `updatedAt` — account kab bana aur kab update hua, Prisma khud track karega.
+    - `@@map("users")` — code mein `prisma.user` likhenge, par database mein clean lowercase table name `users` banega.
+  - `npx prisma db push` run karke table seedha Neon database mein bana diya aur Prisma Client generate ho gaya.
+- **`src/config/db.js` ko `PrismaClient` par switch kiya:**
+  - `{ prisma, connectToDB }` export kiya taaki `server.js` DB connect kar sake aur future APIs `prisma` use kar sakein.
+  - Connection fail hone par `process.exit(1)` lagaya — **kyu?** Agar database (kitchen) hi band ho to server (restaurant) khula rakhne ka koi fayda nahi; `1` exit code se turant pata chal jata hai ki startup fail hua hai (**fail-fast** pattern).
+
+#### Aaj jo errors aaye & kaise fix kiye (Next project mein yaad rakhna!)
+- **`Cannot find module 'dotenv'`:** Package install karna bhoole the → `npm install dotenv` se fix hua.
+- **`Cannot find module './app'`:** `app.js` `src/` folder ke andar tha, root mein nahi → path `./src/app` kiya.
+- **Neon `ENOTFOUND` error:** `nslookup` se check kiya to pata chala Wi-Fi/ISP DNS (`10.212.224.67`) ne `Query refused` diya, jabki Google DNS (`8.8.8.8`) ne turant IP de diya → Windows Wi-Fi IPv4 DNS ko `8.8.8.8` / `1.1.1.1` par set kiya aur chal gaya!
+
+#### Agla Step (Day 2)
+- Pehla Auth API banana: `POST /api/auth/signup`.

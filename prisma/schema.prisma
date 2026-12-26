@@ -1,0 +1,23 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("NEON_URI")
+}
+
+model User {                                         // code mein: prisma.user
+  id                  String    @id @default(uuid())  // unique ID, apne aap
+  name                String                          // zaroori field
+  email               String    @unique               // duplicate email nahi
+  passwordHash        String?                         // ? = khali ho sakta hai (Google user)
+  googleId            String?   @unique               // Google login ke liye
+  emailVerified       Boolean   @default(false)       // OTP ke baad true
+  failedLoginAttempts Int       @default(0)           // galat password ki ginti
+  lockedUntil         DateTime?                       // account kab tak locked
+  createdAt           DateTime  @default(now())       // kab bana
+  updatedAt           DateTime  @updatedAt            // Prisma khud update karta hai
+
+  @@map("users")                                      // database mein table ka naam
+}
