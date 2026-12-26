@@ -305,3 +305,49 @@ Yahan har commit ke baad likhenge ki **kya kiya aur kyu kiya**, taaki future mei
 
 #### Agla Step (Day 2)
 - Pehla Auth API banana: `POST /api/auth/signup`.
+
+
+---
+
+### Day 2 — Register, Login, Logout, Lockout & Auth Middleware (2026-12-26)
+
+**Phase:** Phase 1 — TeamSync (Auth Core)
+
+#### Kya kiya aur kyu kiya?
+- **4 packages install kiye (`bcryptjs`, `jsonwebtoken`, `cookie-parser`, `zod`):**
+  - `bcryptjs` — password ko **hash** karke save karne ke liye (plain password kabhi DB mein store nahi karte).
+  - `jsonwebtoken` — login ke baad **JWT token** banane aur verify karne ke liye.
+  - `cookie-parser` — request mein aane wali `httpOnly` cookie ko `req.cookies` mein padhne ke liye.
+  - `zod` (v4) — user ka input (`name`, `email`, `password`) validate karne ke liye.
+- **Clean folder structure banaya:**
+  - `src/routes/auth.routes.js` — sirf URLs (`/register`, `/login`, `/logout`, `/me`).
+  - `src/controllers/auth.controller.js` — asli logic.
+  - `src/middlewares/auth.middleware.js` — protected routes ke gate par khada **security guard**.
+  - **Kyu?** Routes, logic, aur security checks alag rakhne se code padhna aur maintain karna aasaan ho jata hai.
+- **`src/config/config.js` mein `JWT_SECRET` check add kiya:**
+  - **Kyu?** Fail-fast! Agar `.env` mein `JWT_SECRET` missing ho, to server start hote hi turant bata de.
+- **`POST /api/auth/register`:**
+  - Zod se `name` (2–100), `email` (`trim().toLowerCase()`), aur `password` (8–72 chars — kyunki `bcrypt` 72 bytes ke baad ignore karta hai) validate kiya.
+  - Duplicate email par `409 Conflict` aur race condition (`P2002`) bhi handle kiya.
+  - `bcrypt.hash(password, 10)` se password hash kiya aur Prisma `select` se sirf safe fields return kiye (**`passwordHash` kabhi response mein nahi jata**).
+- **`POST /api/auth/login`:**
+  - Email na mile ya password galat ho → dono par same generic message (`"Invalid email or password"`) diya — **kyu?** Taaki attacker pata na kar sake ki kaunsa email registered hai.
+  - Google-only account check (`!user.passwordHash`) add kiya.
+  - **Brute-force protection (Account Lockout):** 5 galat password tries par account **15 min ke liye lock** (`423 Locked`). Purana lock expire hone par count wapas `1` se start hota hai (ek typo par dubara turant lock nahi hoga). Sahi login par count reset (`0`, `null`).
+  - JWT token ko **`httpOnly` cookie** mein store kiya (`httpOnly: true` XSS se bachata hai, `secure` prod HTTPS ke liye, `sameSite: "lax"` CSRF se basic protection, `maxAge: 7 days`).
+- **`POST /api/auth/logout`:**
+  - `res.clearCookie("token", ...)` wahi same options (`httpOnly`, `secure`, `sameSite`) ke saath call kiya taaki browser cookie ko cleanly delete kare.
+- **`auth.middleware.js` + `GET /api/auth/me`:**
+  - Middleware `req.cookies.token` verify karta hai, DB mein check karta hai user abhi exist karta hai ya nahi (safe `select`), aur `req.user` set karke `next()` call karta hai.
+  - `JsonWebTokenError` / `TokenExpiredError` par `500` ke bajaye clean `401` return karta hai.
+
+#### Aaj jo cheezein / gotchas seekhe (Next project mein yaad rakhna!)
+- **Zod v4 mein `error.issues` use hota hai** (`error.errors` ki jagah).
+- **Login par `name` kyu nahi lete:** `name` unique nahi hota (2 logon ka same naam ho sakta hai); `email` `@unique` hai, aur login response mein `user.name` DB se waise bhi mil jata hai.
+- **Postman Cookie Jar issue:** Backend ne valid `Set-Cookie` header (`token=...; Path=/; HttpOnly; SameSite=Lax`) bheja, lekin Postman Desktop ke `Manage Cookies` mein cookie store nahi hui (`0 cookies`), jis wajah se `/me` ko `401` mila. Ise `curl.exe` cookie jar ya Postman fix / frontend browser se baad mein verify karna hai.
+
+#### Agla Step (Day 3 Roadmap)
+1. Forgot / Reset Password
+2. Email OTP Verification (`emailVerified: true`)
+3. Google OAuth (same email = ek hi account)
+4. Workspaces & Roles (`Admin`, `Member`, `Viewer`)
