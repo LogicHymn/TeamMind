@@ -494,3 +494,34 @@ Yahan har commit ke baad likhenge ki **kya kiya aur kyu kiya**, taaki future mei
 
 #### Agla Step (Day 4)
 - **Team Invites:** Email invite (`Pending` / `Accepted`), bina account walon ka sign-up par auto-join, expiring & revocable WhatsApp invite link, aur rule ki **link se join hone par role kabhi `ADMIN` nahi hoga**!
+
+
+---
+
+### Day 3 (Part 5) — Backend/Frontend Folder Split, CORS & Tailwind Setup (2026-12-27)
+
+**Phase:** Phase 1 — TeamSync (Frontend Foundation Ready)
+
+#### Kya kiya aur kyu kiya?
+- **Project ko 2 clean folders mein split kiya:**
+  - `backend/` — `src/`, `prisma/`, `server.js`, `package.json`, `.env`, `.env.example` sab ek saath shift kiya.
+  - `frontend/` — naya React + Vite app setup kiya.
+  - **Kyu?** Backend aur frontend alag rakhne se deployments (Render + Vercel) aur dependencies bilkul clean rehte hain.
+  - Saare relative `require(...)` paths check kiye — kyunki sab files ek saath move hui thi, ek bhi import change nahi karna pada!
+- **`.gitignore` update kiya:**
+  - `node_modules/`, `.env`, `.env.local`, aur `dist/` add kiye (dono `backend/` aur `frontend/` ke liye automatically kaam karega).
+- **`backend/src/app.js` mein `cors` add kiya:**
+  - `cors({ origin: process.env.CLIENT_URL || "http://localhost:5173", credentials: true })`
+  - **Kyu?** `credentials: true` ke bina browser `httpOnly` JWT cookie ko `localhost:5173` ↔ `localhost:3000` ke beech nahi bhejta!
+- **`frontend/` mein minimal React + Vite + Tailwind CSS v4 setup kiya:**
+  - `vite.config.js` mein `@tailwindcss/vite` plugin aur `src/index.css` mein sirf `@import "tailwindcss";` (zero extra config file!).
+  - `frontend/.env` (`VITE_API_URL` + `VITE_GOOGLE_CLIENT_ID`) aur `frontend/.env.example` add kiye.
+  - `src/App.jsx` mein basic Tailwind test card rakha.
+
+#### Yaad rakhne wali chhoti baatein
+- Ab backend & Prisma commands **`cd backend`** karke run karne hain (`npm run dev`, `npx prisma studio`, `npx prisma db push`).
+- Frontend commands **`cd frontend`** karke run karne hain (`npm run dev`).
+- First time `backend/` mein `npm install cors` aur `frontend/` mein `npm install` (React, Router, Google OAuth, Vite, Tailwind) run karna hai.
+
+#### Agla Step (Tomorrow — Day 4)
+- **Simple Auth + Workspace Frontend:** Landing Page, Register, Login (Real Google button!), OTP Verification, Forgot/Reset Password, aur Protected Dashboard!
