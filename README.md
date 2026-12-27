@@ -351,3 +351,38 @@ Yahan har commit ke baad likhenge ki **kya kiya aur kyu kiya**, taaki future mei
 2. Email OTP Verification (`emailVerified: true`)
 3. Google OAuth (same email = ek hi account)
 4. Workspaces & Roles (`Admin`, `Member`, `Viewer`)
+
+
+---
+
+### Day 3 (Part 1) — Forgot & Reset Password (2026-12-27)
+
+**Phase:** Phase 1 — TeamSync (Auth Security)
+
+#### Kya kiya aur kyu kiya?
+- **`prisma/schema.prisma` mein `PasswordResetToken` table add kiya (`password_reset_tokens`):**
+  - `tokenHash` (`@unique`) — plain token DB mein kabhi save nahi karte (agar DB leak ho jaye tab bhi koi kisi ka password reset nahi kar sakta).
+  - `userId` + `@relation(..., onDelete: Cascade)` — user delete ho to uske saare reset tokens bhi apne aap delete ho jayein.
+  - `expiresAt` — token sirf **15 minute** valid rahega.
+  - `usedAt?` — password reset hone ke baad timestamp lag jata hai (**single-use token**).
+  - `npx prisma db push` run karke table Neon DB mein sync kiya.
+- **Node ka built-in `crypto` module use kiya (no extra package!):**
+  - `crypto.randomBytes(32).toString("hex")` se strong random token banaya.
+  - **Reset token par `SHA-256`, password par `bcrypt` kyu?** Human password weak hota hai isliye slow `bcrypt` zaroori hai. 32-byte random token guess karna already impossible hai, aur `SHA-256` har baar same hash deta hai jisse DB mein `findUnique({ where: { tokenHash } })` turant match ho jata hai.
+- **`POST /api/auth/forgot-password`:**
+  - Email exist kare ya na kare (ya Google-only account ho) → **hamesha same `200 OK` message** return hota hai — **kyu?** Taaki attacker check na kar sake ki kaunsa email registered hai.
+  - Purane unused tokens `deleteMany` se delete karke sirf naya token active rakha.
+  - Plain token sirf terminal mein print hota hai (testing ke liye); API response mein **kabhi** nahi bhejte.
+- **`POST /api/auth/reset-password`:**
+  - Incoming token hash karke check karta hai: exist karta hai? unused hai? expire to nahi hua?
+  - **`prisma.$transaction([...])`** use kiya — taaki password update, account unlock (`failedLoginAttempts: 0`, `lockedUntil: null`), aur token `usedAt` mark — teeno **ek saath (atomically)** hon.
+
+#### Aaj jo concepts clear kiye (Revision notes!)
+- **Zod** = gatekeeper (data DB mein jaane se pehle validate + clean karta hai); alternatives: `Joi`, `express-validator`, `Yup`.
+- **Prisma** = JS aur PostgreSQL ke beech translator (jaise MongoDB ke liye Mongoose); alternatives: `Drizzle`, `Sequelize`, `Knex`, raw `pg` SQL.
+- **Middleware order (protected routes):** `express.json()` → `cookieParser()` → `authMiddleware` (`401`) → `Zod` (`400`) → `Prisma` (DB).
+
+#### Agla Step (Day 3 — Remaining)
+- Email OTP Verification (`emailVerified: true`)
+- Google OAuth (same email = ek hi account)
+- Workspaces & Roles (`Admin`, `Member`, `Viewer`)

@@ -1,3 +1,4 @@
+const crypto = require("crypto"); // Generating & Hashing Reset Token
 const bcrypt = require("bcryptjs"); // Hashing the Password
 const jwt = require("jsonwebtoken"); // Creating JWT Token
 const { z } = require("zod"); // Validating the Data
@@ -6,6 +7,11 @@ const config = require("../config/config"); // Env Secrets
 
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCK_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+const RESET_TOKEN_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes
+
+function hashToken(rawToken) {
+  return crypto.createHash("sha256").update(rawToken).digest("hex");
+}
 
 // Validation Schema
 const registerSchema = z.object({
@@ -230,4 +236,139 @@ function getMe(req, res) {
   });
 }
 
-module.exports = { register, login, logout, getMe };
+// Forgot Password Validation Schema
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().toLowerCase().email("Please enter a valid email"),
+});
+
+// Forgot Password Function
+async function forgotPassword(req, res) {
+  try {
+    const parsed = forgotPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Validation failed",
+        details: parsed.error.issues.map((issue) => ({
+          field: issue.path[0],
+          message: issue.message,
+        })),
+      });
+    }
+
+    const { email } = parsed.data;
+    const user = await prisma.user.findUnique({ where: { email } });
+
+    // Always return the same message (so attackers can't check which emails exist)
+    const genericMessage =
+      "If an account with that email exists, a password reset token has been sent.";
+
+    if (!user || !user.passwordHash) {
+      return res.status(200).json({ message: genericMessage });
+    }
+
+    // Delete older unused tokens for this user
+    await prisma.passwordResetToken.deleteMany({
+      where: { userId: user.id, usedAt: null },
+    });
+
+    // Generate random token, store only its SHA-256 hash in DB
+    const rawToken = crypto.randomBytes(32).toString("hex");
+    const tokenHash = hashToken(rawToken);
+
+    await prisma.passwordResetToken.create({
+      data: {
+        tokenHash,
+        userId: user.id,
+        expiresAt: new Date(Date.now() + RESET_TOKEN_EXPIRY_MS),
+      },
+    });
+
+    // Dev only: print plain token in terminal (email sending will be added later)
+    console.log(`[DEV] Password reset token for ${email}: ${rawToken}`);
+
+    return res.status(200).json({ message: genericMessage });
+  } catch (error) {
+    console.error("Forgot password error:", error);
+    return res.status(500).json({
+      error: "Internal server error",
+    });
+  }
+}
+
+// Reset Password Validation Schema
+const resetPasswordSchema = z.object({
+  token: z.string().trim().min(1, "Reset token is required"),
+  newPassword: z
+    .string()
+    .min(8, "Password must be at least 8 characters")
+    .max(72, "Password must be at most 72 characters"),
+});
+
+// Reset Password Function
+async function resetPassword(req, res) {
+  try {
+    const parsed = resetPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Validation failed",
+        details: parsed.error.issues.map((issue) => ({
+          field: issue.path[0],
+          message: issue.message,
+        })),
+      });
+    }
+
+    const { token, newPassword } = parsed.data;
+    const tokenHash = hashToken(token);
+
+    const resetRecord = await prisma.passwordResetToken.findUnique({
+      where: { tokenHash },
+    });
+
+    if (
+      !resetRecord ||
+      resetRecord.usedAt ||
+      resetRecord.expiresAt <= new Date()
+    ) {
+      return res.status(400).json({
+        error: "Invalid or expired reset token",
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+
+    // Update password, unlock account, and mark token used atomically
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: resetRecord.userId },
+        data: {
+          passwordHash,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+        },
+      }),
+      prisma.passwordResetToken.update({
+        where: { id: resetRecord.id },
+        data: { usedAt: new Date() },
+      }),
+    ]);
+
+    return res.status(200).json({
+      message: "Password reset successful. Please log in with your new password.",
+    });
+  } catch (error) {
+    console.error("Reset password error:", error);
+    return res.status(500).json({
+      error: "Internal server error",
+    });
+  }
+}
+
+module.exports = {
+  register,
+  login,
+  logout,
+  getMe,
+  forgotPassword,
+  resetPassword,
+};
