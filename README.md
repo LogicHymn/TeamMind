@@ -61,6 +61,7 @@ A shared workspace where teams manage tasks and upload documents into one centra
 - Email & password authentication with JWT stored in `httpOnly` cookies
 - Google OAuth sign-in with **automatic account linking** (same email across Google and password maps to one account)
 - Forgot password / reset password flow and secure logout
+- Email OTP verification (`POST /api/auth/send-otp` and `POST /api/auth/verify-otp`)
 
 ### Collaboration (TeamSync)
 - Create and manage workspaces and teams
@@ -382,7 +383,43 @@ Yahan har commit ke baad likhenge ki **kya kiya aur kyu kiya**, taaki future mei
 - **Prisma** = JS aur PostgreSQL ke beech translator (jaise MongoDB ke liye Mongoose); alternatives: `Drizzle`, `Sequelize`, `Knex`, raw `pg` SQL.
 - **Middleware order (protected routes):** `express.json()` → `cookieParser()` → `authMiddleware` (`401`) → `Zod` (`400`) → `Prisma` (DB).
 
+
+---
+
+### Day 3 (Part 2) — Email OTP Verification (2026-12-27)
+
+**Phase:** Phase 1 — TeamSync (Auth Security)
+
+#### Kya kiya aur kyu kiya?
+- **`prisma/schema.prisma` mein `EmailOtp` table add kiya (`email_otps`):**
+  - `otpHash` (`@unique` **nahi** hai — kyunki 2 alag users ko same 6-digit OTP mil sakta hai).
+  - `userId` + `@relation(..., onDelete: Cascade)` — user delete ho to uske saare OTP records bhi delete ho jayein.
+  - `attempts` (`@default(0)`) — galat OTP tries track karne ke liye (max **5** tries — brute-force protection).
+  - `expiresAt` — OTP sirf **10 minute** valid rahega.
+  - `usedAt?` — verify hone ke baad timestamp lag jata hai (**single-use OTP**).
+  - `User` model par `emailOtps EmailOtp[]` relation add kiya aur `email_otps` table Neon DB mein sync kiya.
+- **`POST /api/auth/send-otp`:**
+  - Zod se `email` validate kiya (`trim().toLowerCase().email()`).
+  - User exist na kare ya pehle se `emailVerified: true` ho → **hamesha same generic `200 OK` message** return hota hai (email enumeration se bachne ke liye).
+  - Purane unused OTPs `deleteMany` se delete karke sirf naya OTP active rakha.
+  - `crypto.randomInt(100000, 1000000).toString()` se secure 6-digit OTP banaya aur **`bcrypt.hash(otp, 10)`** karke DB mein save kiya.
+  - Plain OTP sirf terminal mein `[DEV]` log hota hai (testing ke liye); email sending baad mein add hogi.
+- **`POST /api/auth/verify-otp`:**
+  - Zod se `email` aur `otp` (`/^\d{6}$/` — exact 6 digits) validate kiya.
+  - Already verified user par `200` (`"Email is already verified"`).
+  - Latest unused OTP (`orderBy: { createdAt: "desc" }`) nikal kar expiry aur attempt limit (`>= 5` → `429`) check kiya.
+  - Galat OTP par `attempts` increment hota hai; 5th galat try par `429 Too many failed attempts`.
+  - Sahi OTP par **`prisma.$transaction([...])`** se atomically `user.emailVerified = true` aur `otpRecord.usedAt = new Date()` set hota hai.
+- **Kab `send-otp` use hota hai?**
+  - `register` ke turant baad (abhi `register` khud OTP nahi bhejta).
+  - **"Resend OTP"** ke liye (OTP expire hone par, email na milne par, ya 5 wrong attempts ke `429` ke baad).
+  - Baad mein jab email verification enforce karenge (`login` ya sensitive actions par), tab unverified users ke liye.
+
+#### Aaj jo errors aaye & kaise fix kiye (Next project mein yaad rakhna!)
+- **`send-otp` par `500 Internal Server Error` (`auth.controller.js:399`):** `nodemon` `node_modules/.prisma/client` ko watch nahi karta. `prisma generate` run karne ke baad running server mein purana Prisma Client cached tha (`prisma.emailOtp` was `undefined`) → `nodemon` restart (`rs` ya `Ctrl+C` + `npm run dev`) karne se fix hua!
+- **`nodemon app crashed` (`TypeError: argument handler must be a function`):** `src/routes/auth.routes.js` ke last mein `module.exports = router;` galti se delete ho gaya tha → wapas add karne se fix hua.
+- **Wrong OTP par `"Email is already verified"` (`200`):** Woh account pehle se `emailVerified: true` tha, isliye OTP check hone se pehle hi response aa gaya — wrong OTP test karne ke liye hamesha **unverified** email use karo.
+
 #### Agla Step (Day 3 — Remaining)
-- Email OTP Verification (`emailVerified: true`)
 - Google OAuth (same email = ek hi account)
 - Workspaces & Roles (`Admin`, `Member`, `Viewer`)
