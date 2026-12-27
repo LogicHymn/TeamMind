@@ -21,6 +21,7 @@ model User {
 
   passwordResetTokens PasswordResetToken[] // ek user ke multiple reset tokens ho sakte hain
   emailOtps           EmailOtp[] // ek user ke multiple OTP records ho sakte hain
+  memberships         Membership[] // user kis-kis workspace ka member hai
 
   @@map("users") // database mein table ka naam
 }
@@ -48,4 +49,35 @@ model EmailOtp {
   createdAt DateTime  @default(now()) // kab bana
 
   @@map("email_otps") // database mein table ka naam
+}
+
+enum Role {
+  ADMIN // full control (roles change, invite, delete)
+  MEMBER // tasks bana aur edit kar sakta hai
+  VIEWER // sirf dekh sakta hai (read-only)
+}
+
+model Workspace {
+  id        String   @id @default(uuid()) // unique workspace ID
+  name      String // workspace ka naam (e.g. "Backend Team")
+  createdAt DateTime @default(now()) // kab bana
+  updatedAt DateTime @updatedAt // kab last update hua
+
+  memberships Membership[] // is workspace ke saare members
+
+  @@map("workspaces") // database mein table ka naam
+}
+
+model Membership {
+  id          String   @id @default(uuid()) // unique ID
+  userId      String // kaunsa user hai
+  workspaceId String // kaunsa workspace hai
+  role        Role     @default(MEMBER) // kabhi default ADMIN nahi!
+  createdAt   DateTime @default(now()) // kab join kiya
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, workspaceId]) // same user same workspace mein 2 baar nahi jud sakta
+  @@map("memberships") // database mein table ka naam
 }

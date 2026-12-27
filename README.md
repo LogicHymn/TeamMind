@@ -456,3 +456,41 @@ Yahan har commit ke baad likhenge ki **kya kiya aur kyu kiya**, taaki future mei
 
 #### Agla Step (Day 4 / Next)
 - **Workspaces & Roles (`Admin`, `Member`, `Viewer`)** — TeamSync ka core feature!
+
+
+---
+
+### Day 3 (Part 4) — Workspaces, Memberships & Roles (2026-12-27)
+
+**Phase:** Phase 1 — TeamSync (Core Collaboration Foundation)
+
+#### Kya kiya aur kyu kiya?
+- **`prisma/schema.prisma` mein `Role` enum, `Workspace`, aur `Membership` tables add kiye:**
+  - **`enum Role` (`ADMIN`, `MEMBER`, `VIEWER`):** Taaki DB khud koi galat typo (`"admn"`, `"owner"`) reject kar de.
+  - **`role` ko `User` table par kyu nahi rakha?** Kyunki ek hi user Workspace A mein `ADMIN` ho sakta hai aur Workspace B mein `VIEWER`! Isliye **`Membership` join table** banaya (`User` ↔ `Workspace`).
+  - **`@@unique([userId, workspaceId])`:** Ek user same workspace mein 2 baar join nahi kar sakta.
+  - **`role @default(MEMBER)`:** Default kabhi `ADMIN` nahi rakha!
+  - `onDelete: Cascade` lagaya aur `npx prisma db push` se Neon DB mein sync kiya.
+- **`src/middlewares/role.middleware.js` (`requireWorkspaceRole(...allowedRoles)`):**
+  - Reusable server-side guard — har workspace/task/invite/document route par yahi lagega.
+  - Exact request order: `authMiddleware` ("kaun ho?") → `requireWorkspaceRole` ("allowed ho?") → `Zod` ("data sahi hai?") → `Prisma` (DB).
+  - Non-member ya galat role par **`403 Forbidden`**.
+- **5 Workspace APIs (`src/controllers/workspace.controller.js` + `src/routes/workspace.routes.js`):**
+  - `router.use(authMiddleware)` top par laga hai, to bina login koi route nahi khulta (`401`).
+  - `POST /api/workspaces` — Prisma **nested write** se atomically workspace + creator ki `ADMIN` membership banti hai (bina Admin wala workspace kabhi nahi ban sakta).
+  - `GET /api/workspaces` — sirf logged-in user ke apne workspaces (`myRole` + `memberCount`).
+  - `GET /api/workspaces/:workspaceId` — workspace details + members list (bina `passwordHash`).
+  - `PATCH /api/workspaces/:workspaceId/members/:userId/role` (`ADMIN` only) — member role change.
+  - `DELETE /api/workspaces/:workspaceId/members/:userId` (`ADMIN` only) — member remove.
+- **Last Admin Guardrail:**
+  - Workspace ke aakhri `ADMIN` ko na **demote** kiya ja sakta hai (`400`) aur na **remove** kiya ja sakta hai (`400`)!
+- **`src/app.js`:** `app.use("/api/workspaces", workspaceRoutes);` mount kiya.
+- **Postman mein 6/6 tests pass kiye:** Create (`201`), List (`200`), Details (`200`), Last Admin Demote (`400`), Last Admin Remove (`400`), Fake Workspace (`403`).
+
+#### Aaj jo cheezein / errors seekhe (Next project mein yaad rakhna!)
+- **`prisma/schema.prisma` duplicate model error (`P1012`):** File mein models duplicate ho gaye the + `User.memberships` relation missing tha → schema clean karke `npx prisma db push` pass hua.
+- **Team Git habit:** Push karne se pehle (ya kaam start karte hi) **`git pull origin main`** run karne se teammate conflicts avoid hote hain!
+- **Vim editor (`git rebase --continue`):** `Esc` → `:wq` → `Enter` se save & exit hota hai.
+
+#### Agla Step (Day 4)
+- **Team Invites:** Email invite (`Pending` / `Accepted`), bina account walon ka sign-up par auto-join, expiring & revocable WhatsApp invite link, aur rule ki **link se join hone par role kabhi `ADMIN` nahi hoga**!
