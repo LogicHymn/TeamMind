@@ -419,7 +419,40 @@ Yahan har commit ke baad likhenge ki **kya kiya aur kyu kiya**, taaki future mei
 - **`send-otp` par `500 Internal Server Error` (`auth.controller.js:399`):** `nodemon` `node_modules/.prisma/client` ko watch nahi karta. `prisma generate` run karne ke baad running server mein purana Prisma Client cached tha (`prisma.emailOtp` was `undefined`) → `nodemon` restart (`rs` ya `Ctrl+C` + `npm run dev`) karne se fix hua!
 - **`nodemon app crashed` (`TypeError: argument handler must be a function`):** `src/routes/auth.routes.js` ke last mein `module.exports = router;` galti se delete ho gaya tha → wapas add karne se fix hua.
 - **Wrong OTP par `"Email is already verified"` (`200`):** Woh account pehle se `emailVerified: true` tha, isliye OTP check hone se pehle hi response aa gaya — wrong OTP test karne ke liye hamesha **unverified** email use karo.
+- **Resend OTP par Postman mein `200 OK` dikhe par terminal mein OTP print na ho:** Check karo ki user DB mein **exist** karta hai aur **`emailVerified` abhi `false`** hai (ye security design hai, bug nahi!).
 
 #### Agla Step (Day 3 — Remaining)
 - Google OAuth (same email = ek hi account)
 - Workspaces & Roles (`Admin`, `Member`, `Viewer`)
+
+
+---
+
+### Day 3 (Part 3) — Google OAuth & Account Linking (2026-12-27)
+
+**Phase:** Phase 1 — TeamSync (Auth Complete!)
+
+#### Kya kiya aur kyu kiya?
+- **`google-auth-library` install kiya:**
+  - **Kyu?** Heavy `Passport.js` ke bajaye official lightweight library — ye Google ke signed `idToken` ko server par directly verify karti hai (ID-token flow mein `CLIENT_SECRET` bhi backend code mein zaroori nahi hota!).
+- **`src/config/config.js` aur `.env.example` mein `GOOGLE_CLIENT_ID` add kiya:**
+  - Startup par `throw` nahi lagaya — agar `.env` mein key na ho to server crash na ho, `/api/auth/google` clean `503` de.
+- **`POST /api/auth/google` banaya (same email = ek hi account!):**
+  - Zod se `idToken` validate kiya.
+  - `googleClient.verifyIdToken({ idToken, audience: config.GOOGLE_CLIENT_ID })` se verify kiya — galat/expired ya kisi dusri app ke token par clean `401`.
+  - Check kiya **`email_verified === true`** (unverified email par kabhi account link nahi karte!).
+  - **3 Account Cases:**
+    1. `googleId` pehle se DB mein hai → direct login.
+    2. Same `email` pehle se password account ke saath hai → **`googleId` usi account mein link** ho jata hai + `emailVerified: true` (hijack rokne ke liye alag `googleId` par `409`).
+    3. Bilkul naya user → naya account create (`passwordHash: null`, `emailVerified: true`).
+  - Wahi same **JWT token + `httpOnly` cookie** set kiya jo normal login mein hota hai.
+
+#### Aaj jo errors / doubts clear hue (Next project mein yaad rakhna!)
+- **`Access Token` ≠ `ID Token`:** Backend verification ke liye `id_token` (`eyJ...`) chahiye hota hai, `access_token` (`ya29...`) nahi — iske liye `openid email profile` scope zaroori hai.
+- **OAuth Playground default Client ID trap:** Agar Settings (⚙️) mein **`Use your own OAuth credentials`** tick na karo, to token Playground ke default ID (`407408718192...`) se sign hota hai aur hamara `audience` check usse `401` dekar reject karta hai (jo sahi security hai!).
+- **`GOOGLE_CLIENT_ID` expire nahi hota** (permanent hai). Sirf `id_token` (~1 hr) expire hota hai — live website par Google button har login par fresh `id_token` deta hai.
+- **Deploy Checklist:** Google Console mein live frontend URL (`Authorized JavaScript origins`), Audience ko `Testing` se `In production` (`Publish app`), aur Render env vars mein `GOOGLE_CLIENT_ID`, `NEON_URI`, `JWT_SECRET`, `NODE_ENV=production`.
+- **`.env` edit karne ke baad `npm run dev` manually restart karna zaroori hai** (nodemon `.env` watch nahi karta).
+
+#### Agla Step (Day 4 / Next)
+- **Workspaces & Roles (`Admin`, `Member`, `Viewer`)** — TeamSync ka core feature!

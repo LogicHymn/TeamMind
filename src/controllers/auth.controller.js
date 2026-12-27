@@ -2,8 +2,11 @@ const crypto = require("crypto"); // Generating & Hashing Reset Token
 const bcrypt = require("bcryptjs"); // Hashing the Password
 const jwt = require("jsonwebtoken"); // Creating JWT Token
 const { z } = require("zod"); // Validating the Data
+const { OAuth2Client } = require("google-auth-library"); // Verifying Google ID Token
 const { prisma } = require("../config/db"); // Database Connection
 const config = require("../config/config"); // Env Secrets
+
+const googleClient = new OAuth2Client(config.GOOGLE_CLIENT_ID);
 
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCK_DURATION_MS = 15 * 60 * 1000; // 15 minutes
@@ -522,6 +525,122 @@ async function verifyOtp(req, res) {
   }
 }
 
+// Google OAuth Validation Schema
+const googleAuthSchema = z.object({
+  idToken: z.string().trim().min(1, "Google ID token is required"),
+});
+
+// Google OAuth Login / Signup Function (same email = 1 account)
+async function googleAuth(req, res) {
+  try {
+    if (!config.GOOGLE_CLIENT_ID) {
+      return res.status(503).json({
+        error: "Google OAuth is not configured yet. Add GOOGLE_CLIENT_ID in .env.",
+      });
+    }
+
+    // 1. Validate request body
+    const parsed = googleAuthSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Validation failed",
+        details: parsed.error.issues.map((issue) => ({
+          field: issue.path[0],
+          message: issue.message,
+        })),
+      });
+    }
+
+    // 2. Verify Google ID token with Google's public keys
+    let ticket;
+    try {
+      ticket = await googleClient.verifyIdToken({
+        idToken: parsed.data.idToken,
+        audience: config.GOOGLE_CLIENT_ID,
+      });
+    } catch {
+      return res.status(401).json({
+        error: "Invalid or expired Google token",
+      });
+    }
+
+    const payload = ticket.getPayload();
+    if (!payload || !payload.email || !payload.email_verified) {
+      return res.status(401).json({
+        error: "Google email is not verified",
+      });
+    }
+
+    const googleId = payload.sub;
+    const email = payload.email.trim().toLowerCase();
+    const name = payload.name?.trim() || email.split("@")[0];
+
+    // 3. Find existing user by googleId OR email (account linking)
+    let user = await prisma.user.findUnique({ where: { googleId } });
+
+    if (!user) {
+      const existingByEmail = await prisma.user.findUnique({ where: { email } });
+
+      if (existingByEmail) {
+        // Prevent hijacking if linked to a different Google account
+        if (existingByEmail.googleId && existingByEmail.googleId !== googleId) {
+          return res.status(409).json({
+            error: "This email is already linked to a different Google account.",
+          });
+        }
+
+        // Link Google account to existing email/password account
+        user = await prisma.user.update({
+          where: { id: existingByEmail.id },
+          data: {
+            googleId,
+            emailVerified: true,
+          },
+        });
+      } else {
+        // Create brand-new Google user (passwordHash stays null)
+        user = await prisma.user.create({
+          data: {
+            name,
+            email,
+            googleId,
+            emailVerified: true,
+          },
+        });
+      }
+    }
+
+    // 4. Create same JWT token and httpOnly cookie as normal login
+    const token = jwt.sign(
+      { userId: user.id, email: user.email },
+      config.JWT_SECRET,
+      { expiresIn: "7d" }
+    );
+
+    res.cookie("token", token, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "lax",
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+
+    return res.status(200).json({
+      message: "Google sign-in successful",
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        emailVerified: user.emailVerified,
+      },
+    });
+  } catch (error) {
+    console.error("Google auth error:", error);
+    return res.status(500).json({
+      error: "Internal server error",
+    });
+  }
+}
+
 module.exports = {
   register,
   login,
@@ -531,4 +650,5 @@ module.exports = {
   resetPassword,
   sendOtp,
   verifyOtp,
+  googleAuth,
 };

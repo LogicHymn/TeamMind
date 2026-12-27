@@ -8,6 +8,7 @@ const {
   resetPassword,
   sendOtp,
   verifyOtp,
+  googleAuth,
 } = require("../controllers/auth.controller");
 const authMiddleware = require("../middlewares/auth.middleware");
 
@@ -21,5 +22,6 @@ router.post("/forgot-password", forgotPassword);
 router.post("/reset-password", resetPassword);
 router.post("/send-otp", sendOtp);
 router.post("/verify-otp", verifyOtp);
+router.post("/google", googleAuth);
 
 module.exports = router;

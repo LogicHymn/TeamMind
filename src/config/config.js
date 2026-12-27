@@ -9,6 +9,7 @@ if (!process.env.JWT_SECRET) {
 const config = {
   NEON_URI: process.env.NEON_URI,
   JWT_SECRET: process.env.JWT_SECRET,
+  GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
 };
 
 module.exports = config;
