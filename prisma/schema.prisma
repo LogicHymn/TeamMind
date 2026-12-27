@@ -7,31 +7,45 @@ datasource db {
   url      = env("NEON_URI")
 }
 
-model User {                                         // code mein: prisma.user
-  id                  String    @id @default(uuid())  // unique ID, apne aap
-  name                String                          // zaroori field
-  email               String    @unique               // duplicate email nahi
-  passwordHash        String?                         // ? = khali ho sakta hai (Google user)
-  googleId            String?   @unique               // Google login ke liye
-  emailVerified       Boolean   @default(false)       // OTP ke baad true
-  failedLoginAttempts Int       @default(0)           // galat password ki ginti
-  lockedUntil         DateTime?                       // account kab tak locked
-  createdAt           DateTime  @default(now())       // kab bana
-  updatedAt           DateTime  @updatedAt            // Prisma khud update karta hai
+model User {
+  id                  String    @id @default(uuid()) // unique ID, apne aap
+  name                String // zaroori field
+  email               String    @unique // duplicate email nahi
+  passwordHash        String? // ? = khali ho sakta hai (Google user)
+  googleId            String?   @unique // Google login ke liye
+  emailVerified       Boolean   @default(false) // OTP ke baad true
+  failedLoginAttempts Int       @default(0) // galat password ki ginti
+  lockedUntil         DateTime? // account kab tak locked
+  createdAt           DateTime  @default(now()) // kab bana
+  updatedAt           DateTime  @updatedAt // Prisma khud update karta hai
 
-  passwordResetTokens PasswordResetToken[]            // ek user ke multiple reset tokens ho sakte hain
+  passwordResetTokens PasswordResetToken[] // ek user ke multiple reset tokens ho sakte hain
+  emailOtps           EmailOtp[] // ek user ke multiple OTP records ho sakte hain
 
-  @@map("users")                                      // database mein table ka naam
+  @@map("users") // database mein table ka naam
 }
 
-model PasswordResetToken {                            // code mein: prisma.passwordResetToken
-  id        String    @id @default(uuid())            // unique ID
-  tokenHash String    @unique                         // hashed token (plain token DB mein kabhi nahi)
-  userId    String                                    // kis user ka token hai
+model PasswordResetToken {
+  id        String    @id @default(uuid()) // unique ID
+  tokenHash String    @unique // hashed token (plain token DB mein kabhi nahi)
+  userId    String // kis user ka token hai
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  expiresAt DateTime                                  // kab expire hoga (e.g. 15 min)
-  usedAt    DateTime?                                 // use hone ke baad timestamp (single-use)
-  createdAt DateTime  @default(now())                 // kab bana
+  expiresAt DateTime // kab expire hoga (e.g. 15 min)
+  usedAt    DateTime? // use hone ke baad timestamp (single-use)
+  createdAt DateTime  @default(now()) // kab bana
 
-  @@map("password_reset_tokens")                      // database mein table ka naam
+  @@map("password_reset_tokens") // database mein table ka naam
+}
+
+model EmailOtp {
+  id        String    @id @default(uuid()) // unique ID
+  otpHash   String // hashed 6-digit OTP (unique nahi — 2 users ko same OTP mil sakta hai)
+  userId    String // kis user ka OTP hai
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  attempts  Int       @default(0) // galat OTP tries (max 5 — brute-force protection)
+  expiresAt DateTime // kab expire hoga (e.g. 10 min)
+  usedAt    DateTime? // verify hone ke baad timestamp (single-use)
+  createdAt DateTime  @default(now()) // kab bana
+
+  @@map("email_otps") // database mein table ka naam
 }

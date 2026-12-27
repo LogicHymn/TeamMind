@@ -8,6 +8,8 @@ const config = require("../config/config"); // Env Secrets
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCK_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 const RESET_TOKEN_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes
+const OTP_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
+const MAX_OTP_ATTEMPTS = 5;
 
 function hashToken(rawToken) {
   return crypto.createHash("sha256").update(rawToken).digest("hex");
@@ -364,6 +366,162 @@ async function resetPassword(req, res) {
   }
 }
 
+// Send OTP Validation Schema
+const sendOtpSchema = z.object({
+  email: z.string().trim().toLowerCase().email("Please enter a valid email"),
+});
+
+// Send Email OTP Function
+async function sendOtp(req, res) {
+  try {
+    const parsed = sendOtpSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Validation failed",
+        details: parsed.error.issues.map((issue) => ({
+          field: issue.path[0],
+          message: issue.message,
+        })),
+      });
+    }
+
+    const { email } = parsed.data;
+    const user = await prisma.user.findUnique({ where: { email } });
+
+    const genericMessage =
+      "If an unverified account with that email exists, an OTP has been sent.";
+
+    if (!user || user.emailVerified) {
+      return res.status(200).json({ message: genericMessage });
+    }
+
+    // Delete older unused OTPs for this user
+    await prisma.emailOtp.deleteMany({
+      where: { userId: user.id, usedAt: null },
+    });
+
+    // Generate cryptographically secure 6-digit OTP and hash it with bcrypt
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpHash = await bcrypt.hash(otp, 10);
+
+    await prisma.emailOtp.create({
+      data: {
+        otpHash,
+        userId: user.id,
+        expiresAt: new Date(Date.now() + OTP_EXPIRY_MS),
+      },
+    });
+
+    // Dev only: print OTP in terminal (email sending will be added later)
+    console.log(`[DEV] Email OTP for ${email}: ${otp}`);
+
+    return res.status(200).json({ message: genericMessage });
+  } catch (error) {
+    console.error("Send OTP error:", error);
+    return res.status(500).json({
+      error: "Internal server error",
+    });
+  }
+}
+
+// Verify OTP Validation Schema
+const verifyOtpSchema = z.object({
+  email: z.string().trim().toLowerCase().email("Please enter a valid email"),
+  otp: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, "OTP must be a 6-digit code"),
+});
+
+// Verify Email OTP Function
+async function verifyOtp(req, res) {
+  try {
+    const parsed = verifyOtpSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Validation failed",
+        details: parsed.error.issues.map((issue) => ({
+          field: issue.path[0],
+          message: issue.message,
+        })),
+      });
+    }
+
+    const { email, otp } = parsed.data;
+    const user = await prisma.user.findUnique({ where: { email } });
+
+    if (!user) {
+      return res.status(400).json({
+        error: "Invalid or expired OTP",
+      });
+    }
+
+    if (user.emailVerified) {
+      return res.status(200).json({
+        message: "Email is already verified",
+      });
+    }
+
+    const otpRecord = await prisma.emailOtp.findFirst({
+      where: { userId: user.id, usedAt: null },
+      orderBy: { createdAt: "desc" },
+    });
+
+    if (!otpRecord || otpRecord.expiresAt <= new Date()) {
+      return res.status(400).json({
+        error: "Invalid or expired OTP",
+      });
+    }
+
+    if (otpRecord.attempts >= MAX_OTP_ATTEMPTS) {
+      return res.status(429).json({
+        error: "Too many failed attempts. Please request a new OTP.",
+      });
+    }
+
+    const isOtpValid = await bcrypt.compare(otp, otpRecord.otpHash);
+
+    if (!isOtpValid) {
+      const attempts = otpRecord.attempts + 1;
+      await prisma.emailOtp.update({
+        where: { id: otpRecord.id },
+        data: { attempts },
+      });
+
+      if (attempts >= MAX_OTP_ATTEMPTS) {
+        return res.status(429).json({
+          error: "Too many failed attempts. Please request a new OTP.",
+        });
+      }
+
+      return res.status(400).json({
+        error: "Invalid or expired OTP",
+      });
+    }
+
+    // Mark email verified and OTP used atomically
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: user.id },
+        data: { emailVerified: true },
+      }),
+      prisma.emailOtp.update({
+        where: { id: otpRecord.id },
+        data: { usedAt: new Date() },
+      }),
+    ]);
+
+    return res.status(200).json({
+      message: "Email verified successfully",
+    });
+  } catch (error) {
+    console.error("Verify OTP error:", error);
+    return res.status(500).json({
+      error: "Internal server error",
+    });
+  }
+}
+
 module.exports = {
   register,
   login,
@@ -371,4 +529,6 @@ module.exports = {
   getMe,
   forgotPassword,
   resetPassword,
+  sendOtp,
+  verifyOtp,
 };
