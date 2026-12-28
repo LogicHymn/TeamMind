@@ -1,10 +1,11 @@
-const crypto = require("crypto"); // Generating & Hashing Reset Token
-const bcrypt = require("bcryptjs"); // Hashing the Password
+const crypto = require("crypto"); // Generating & Hashing Tokens / OTPs
+const bcrypt = require("bcryptjs"); // Hashing Passwords & OTPs
 const jwt = require("jsonwebtoken"); // Creating JWT Token
-const { z } = require("zod"); // Validating the Data
+const { z } = require("zod"); // Validating Request Bodies
 const { OAuth2Client } = require("google-auth-library"); // Verifying Google ID Token
 const { prisma } = require("../config/db"); // Database Connection
 const config = require("../config/config"); // Env Secrets
+const { sendOtpEmail, sendPasswordResetEmail } = require("../utils/email");
 
 const googleClient = new OAuth2Client(config.GOOGLE_CLIENT_ID);
 
@@ -13,12 +14,57 @@ const LOCK_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 const RESET_TOKEN_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes
 const OTP_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_OTP_ATTEMPTS = 5;
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
+const MAX_OTPS_PER_DAY = 5;
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
+const INVALID_CREDENTIALS_ERROR = "Invalid email or password";
+const INVALID_OTP_ERROR = "Invalid or expired OTP";
+const INVALID_RESET_TOKEN_ERROR = "Invalid or expired reset token";
+
+// Precomputed dummy hash for constant-time comparison when user has no usable password
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync(
+  crypto.randomBytes(32).toString("hex"),
+  10
+);
 
 function hashToken(rawToken) {
   return crypto.createHash("sha256").update(rawToken).digest("hex");
 }
 
-// Validation Schema
+function generateOtp() {
+  return crypto.randomInt(100000, 1000000).toString();
+}
+
+function signAuthToken(user) {
+  return jwt.sign(
+    {
+      userId: user.id,
+      email: user.email,
+      tokenVersion: user.tokenVersion,
+    },
+    config.JWT_SECRET,
+    { expiresIn: "7d" }
+  );
+}
+
+function authCookieOptions() {
+  return {
+    httpOnly: true, // Browser JS cannot read this cookie (protects against XSS)
+    secure: process.env.NODE_ENV === "production", // HTTPS only in production
+    sameSite: "lax", // CSRF protection (works first-party behind Vercel/Vite /api proxy)
+    maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+  };
+}
+
+function formatValidationErrors(zodError) {
+  return zodError.issues.map((issue) => ({
+    field: issue.path[0],
+    message: issue.message,
+  }));
+}
+
+// Validation Schemas
 const registerSchema = z.object({
   name: z
     .string()
@@ -32,26 +78,22 @@ const registerSchema = z.object({
     .max(72, "Password must be at most 72 characters"),
 });
 
-// Register Function
+// Register Function (sends initial OTP asynchronously; does NOT log user in)
 async function register(req, res) {
   try {
-    // 1. Validate request body
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
         error: "Validation failed",
-        details: parsed.error.issues.map((issue) => ({
-          field: issue.path[0],
-          message: issue.message,
-        })),
+        details: formatValidationErrors(parsed.error),
       });
     }
 
     const { name, email, password } = parsed.data;
 
-    // 2. Check if email already exists
     const existingUser = await prisma.user.findUnique({
       where: { email },
+      select: { id: true },
     });
 
     if (existingUser) {
@@ -60,15 +102,22 @@ async function register(req, res) {
       });
     }
 
-    // 3. Hash the password (never store plain password)
     const passwordHash = await bcrypt.hash(password, 10);
+    const otp = generateOtp();
+    const otpHash = await bcrypt.hash(otp, 10);
 
-    // 4. Save user in Neon DB (select only safe fields — never return passwordHash)
+    // Create user and initial verification OTP atomically
     const user = await prisma.user.create({
       data: {
         name,
         email,
         passwordHash,
+        emailOtps: {
+          create: {
+            otpHash,
+            expiresAt: new Date(Date.now() + OTP_EXPIRY_MS),
+          },
+        },
       },
       select: {
         id: true,
@@ -79,8 +128,13 @@ async function register(req, res) {
       },
     });
 
+    // Fire-and-forget: never block register response on email delivery
+    sendOtpEmail(user.email, otp).catch((err) => {
+      console.error("Register OTP email delivery error:", err.message);
+    });
+
     return res.status(201).json({
-      message: "User registered successfully",
+      message: "User registered successfully. Please verify your email with the OTP sent.",
       user,
     });
   } catch (error) {
@@ -98,90 +152,52 @@ async function register(req, res) {
   }
 }
 
-// Login Validation Schema
 const loginSchema = z.object({
   email: z.string().trim().toLowerCase().email("Please enter a valid email"),
   password: z.string().min(1, "Password is required"),
 });
 
-// Login Function
+// Login Function (anti-enumeration + atomic lockout handling)
 async function login(req, res) {
   try {
-    // 1. Validate request body
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
         error: "Validation failed",
-        details: parsed.error.issues.map((issue) => ({
-          field: issue.path[0],
-          message: issue.message,
-        })),
+        details: formatValidationErrors(parsed.error),
       });
     }
 
     const { email, password } = parsed.data;
+    const now = new Date();
 
-    // 2. Find user by email
     const user = await prisma.user.findUnique({
       where: { email },
     });
 
-    if (!user) {
+    // Unknown email or Google-only user: run dummy bcrypt compare and return generic 401
+    if (!user || !user.passwordHash) {
+      await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
       return res.status(401).json({
-        error: "Invalid email or password",
+        error: INVALID_CREDENTIALS_ERROR,
       });
     }
 
-    // 3. Google-only user has no password set
-    if (!user.passwordHash) {
-      return res.status(400).json({
-        error: "This account uses Google sign-in. Please continue with Google.",
-      });
-    }
-
-    // 4. Check if account is temporarily locked
-    const now = new Date();
+    // Locked account: reject EVEN with the correct password using the same generic 401
     if (user.lockedUntil && user.lockedUntil > now) {
-      const minutesLeft = Math.ceil((user.lockedUntil - now) / (60 * 1000));
-      return res.status(423).json({
-        error: `Account is locked. Try again in ${minutesLeft} minute(s).`,
-      });
-    }
-
-    // 5. Compare password with stored hash
-    const isPasswordValid = await bcrypt.compare(password, user.passwordHash);
-
-    if (!isPasswordValid) {
-      // If a previous lock has expired, restart count from 1
-      const lockExpired = user.lockedUntil && user.lockedUntil <= now;
-      const attempts = lockExpired ? 1 : user.failedLoginAttempts + 1;
-      const shouldLock = attempts >= MAX_FAILED_ATTEMPTS;
-
-      await prisma.user.update({
-        where: { id: user.id },
-        data: {
-          failedLoginAttempts: attempts,
-          lockedUntil: shouldLock
-            ? new Date(Date.now() + LOCK_DURATION_MS)
-            : null,
-        },
-      });
-
-      if (shouldLock) {
-        return res.status(423).json({
-          error: "Too many failed attempts. Account locked for 15 minutes.",
-        });
-      }
-
+      await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
       return res.status(401).json({
-        error: "Invalid email or password",
+        error: INVALID_CREDENTIALS_ERROR,
       });
     }
 
-    // 6. Reset failed attempts on successful login
-    if (user.failedLoginAttempts > 0 || user.lockedUntil) {
-      await prisma.user.update({
-        where: { id: user.id },
+    // If a previous lock has expired, clear it atomically before evaluating the password
+    if (user.lockedUntil && user.lockedUntil <= now) {
+      await prisma.user.updateMany({
+        where: {
+          id: user.id,
+          lockedUntil: { lte: now },
+        },
         data: {
           failedLoginAttempts: 0,
           lockedUntil: null,
@@ -189,20 +205,55 @@ async function login(req, res) {
       });
     }
 
-    // 7. Create JWT token
-    const token = jwt.sign(
-      { userId: user.id, email: user.email },
-      config.JWT_SECRET,
-      { expiresIn: "7d" }
-    );
+    const isPasswordValid = await bcrypt.compare(password, user.passwordHash);
 
-    // 8. Store JWT in httpOnly cookie
-    res.cookie("token", token, {
-      httpOnly: true, // Browser JS cannot read this cookie (protects against XSS)
-      secure: process.env.NODE_ENV === "production", // HTTPS only in production
-      sameSite: "lax", // Basic CSRF protection
-      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+    if (!isPasswordValid) {
+      // Atomic increment prevents lost updates across concurrent requests
+      const updated = await prisma.user.update({
+        where: { id: user.id },
+        data: { failedLoginAttempts: { increment: 1 } },
+        select: { failedLoginAttempts: true },
+      });
+
+      if (updated.failedLoginAttempts >= MAX_FAILED_ATTEMPTS) {
+        const lockCheckTime = new Date();
+        await prisma.user.updateMany({
+          where: {
+            id: user.id,
+            OR: [{ lockedUntil: null }, { lockedUntil: { lte: lockCheckTime } }],
+          },
+          data: {
+            lockedUntil: new Date(Date.now() + LOCK_DURATION_MS),
+          },
+        });
+      }
+
+      return res.status(401).json({
+        error: INVALID_CREDENTIALS_ERROR,
+      });
+    }
+
+    // Conditionally reset attempts ONLY if the account was not locked concurrently during bcrypt
+    const unlockCheckTime = new Date();
+    const unlocked = await prisma.user.updateMany({
+      where: {
+        id: user.id,
+        OR: [{ lockedUntil: null }, { lockedUntil: { lte: unlockCheckTime } }],
+      },
+      data: {
+        failedLoginAttempts: 0,
+        lockedUntil: null,
+      },
     });
+
+    if (unlocked.count !== 1) {
+      return res.status(401).json({
+        error: INVALID_CREDENTIALS_ERROR,
+      });
+    }
+
+    const token = signAuthToken(user);
+    res.cookie("token", token, authCookieOptions());
 
     return res.status(200).json({
       message: "Login successful",
@@ -241,42 +292,36 @@ function getMe(req, res) {
   });
 }
 
-// Forgot Password Validation Schema
 const forgotPasswordSchema = z.object({
   email: z.string().trim().toLowerCase().email("Please enter a valid email"),
 });
 
-// Forgot Password Function
+// Forgot Password Function (always returns generic 200; sends email asynchronously)
 async function forgotPassword(req, res) {
   try {
     const parsed = forgotPasswordSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
         error: "Validation failed",
-        details: parsed.error.issues.map((issue) => ({
-          field: issue.path[0],
-          message: issue.message,
-        })),
+        details: formatValidationErrors(parsed.error),
       });
     }
 
     const { email } = parsed.data;
     const user = await prisma.user.findUnique({ where: { email } });
 
-    // Always return the same message (so attackers can't check which emails exist)
     const genericMessage =
-      "If an account with that email exists, a password reset token has been sent.";
+      "If an account with that email exists, a password reset link has been sent.";
 
     if (!user || !user.passwordHash) {
       return res.status(200).json({ message: genericMessage });
     }
 
-    // Delete older unused tokens for this user
+    // Invalidate older unused tokens for this user
     await prisma.passwordResetToken.deleteMany({
       where: { userId: user.id, usedAt: null },
     });
 
-    // Generate random token, store only its SHA-256 hash in DB
     const rawToken = crypto.randomBytes(32).toString("hex");
     const tokenHash = hashToken(rawToken);
 
@@ -288,8 +333,10 @@ async function forgotPassword(req, res) {
       },
     });
 
-    // Dev only: print plain token in terminal (email sending will be added later)
-    console.log(`[DEV] Password reset token for ${email}: ${rawToken}`);
+    // Fire-and-forget: never block response on email delivery
+    sendPasswordResetEmail(email, rawToken).catch((err) => {
+      console.error("Password reset email delivery error:", err.message);
+    });
 
     return res.status(200).json({ message: genericMessage });
   } catch (error) {
@@ -300,7 +347,6 @@ async function forgotPassword(req, res) {
   }
 }
 
-// Reset Password Validation Schema
 const resetPasswordSchema = z.object({
   token: z.string().trim().min(1, "Reset token is required"),
   newPassword: z
@@ -309,54 +355,68 @@ const resetPasswordSchema = z.object({
     .max(72, "Password must be at most 72 characters"),
 });
 
-// Reset Password Function
+// Reset Password Function (interactive transaction + conditional consume)
 async function resetPassword(req, res) {
   try {
     const parsed = resetPasswordSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
         error: "Validation failed",
-        details: parsed.error.issues.map((issue) => ({
-          field: issue.path[0],
-          message: issue.message,
-        })),
+        details: formatValidationErrors(parsed.error),
       });
     }
 
     const { token, newPassword } = parsed.data;
     const tokenHash = hashToken(token);
+    const now = new Date();
 
     const resetRecord = await prisma.passwordResetToken.findUnique({
       where: { tokenHash },
     });
 
-    if (
-      !resetRecord ||
-      resetRecord.usedAt ||
-      resetRecord.expiresAt <= new Date()
-    ) {
+    if (!resetRecord || resetRecord.usedAt || resetRecord.expiresAt <= now) {
       return res.status(400).json({
-        error: "Invalid or expired reset token",
+        error: INVALID_RESET_TOKEN_ERROR,
       });
     }
 
     const passwordHash = await bcrypt.hash(newPassword, 10);
 
-    // Update password, unlock account, and mark token used atomically
-    await prisma.$transaction([
-      prisma.user.update({
+    // Consume token atomically via conditional updateMany inside an interactive transaction
+    const resetCompleted = await prisma.$transaction(async (tx) => {
+      const consumedAt = new Date();
+      const consumed = await tx.passwordResetToken.updateMany({
+        where: {
+          id: resetRecord.id,
+          usedAt: null,
+          expiresAt: { gt: consumedAt },
+        },
+        data: { usedAt: consumedAt },
+      });
+
+      if (consumed.count !== 1) {
+        return false;
+      }
+
+      await tx.user.update({
         where: { id: resetRecord.userId },
         data: {
           passwordHash,
+          emailVerified: true,
           failedLoginAttempts: 0,
           lockedUntil: null,
+          tokenVersion: { increment: 1 },
         },
-      }),
-      prisma.passwordResetToken.update({
-        where: { id: resetRecord.id },
-        data: { usedAt: new Date() },
-      }),
-    ]);
+      });
+
+      return true;
+    });
+
+    if (!resetCompleted) {
+      return res.status(400).json({
+        error: INVALID_RESET_TOKEN_ERROR,
+      });
+    }
 
     return res.status(200).json({
       message: "Password reset successful. Please log in with your new password.",
@@ -369,54 +429,81 @@ async function resetPassword(req, res) {
   }
 }
 
-// Send OTP Validation Schema
 const sendOtpSchema = z.object({
   email: z.string().trim().toLowerCase().email("Please enter a valid email"),
 });
 
-// Send Email OTP Function
+// Send Email OTP Function (60s cooldown + daily cap + generic 200 response)
 async function sendOtp(req, res) {
   try {
     const parsed = sendOtpSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
         error: "Validation failed",
-        details: parsed.error.issues.map((issue) => ({
-          field: issue.path[0],
-          message: issue.message,
-        })),
+        details: formatValidationErrors(parsed.error),
       });
     }
 
     const { email } = parsed.data;
-    const user = await prisma.user.findUnique({ where: { email } });
-
     const genericMessage =
       "If an unverified account with that email exists, an OTP has been sent.";
+
+    const user = await prisma.user.findUnique({ where: { email } });
 
     if (!user || user.emailVerified) {
       return res.status(200).json({ message: genericMessage });
     }
 
-    // Delete older unused OTPs for this user
-    await prisma.emailOtp.deleteMany({
-      where: { userId: user.id, usedAt: null },
+    const now = new Date();
+
+    // Check 60s resend cooldown using history (including invalidated OTP rows)
+    const latestOtp = await prisma.emailOtp.findFirst({
+      where: { userId: user.id },
+      orderBy: { createdAt: "desc" },
+      select: { createdAt: true },
     });
 
-    // Generate cryptographically secure 6-digit OTP and hash it with bcrypt
-    const otp = crypto.randomInt(100000, 1000000).toString();
-    const otpHash = await bcrypt.hash(otp, 10);
+    if (
+      latestOtp &&
+      now.getTime() - latestOtp.createdAt.getTime() < OTP_RESEND_COOLDOWN_MS
+    ) {
+      return res.status(200).json({ message: genericMessage });
+    }
 
-    await prisma.emailOtp.create({
-      data: {
-        otpHash,
+    // Check 24-hour daily cap
+    const dailyCount = await prisma.emailOtp.count({
+      where: {
         userId: user.id,
-        expiresAt: new Date(Date.now() + OTP_EXPIRY_MS),
+        createdAt: { gte: new Date(now.getTime() - ONE_DAY_MS) },
       },
     });
 
-    // Dev only: print OTP in terminal (email sending will be added later)
-    console.log(`[DEV] Email OTP for ${email}: ${otp}`);
+    if (dailyCount >= MAX_OTPS_PER_DAY) {
+      return res.status(200).json({ message: genericMessage });
+    }
+
+    const otp = generateOtp();
+    const otpHash = await bcrypt.hash(otp, 10);
+
+    // Invalidate older unused OTPs instead of deleting (preserves cooldown & daily cap history)
+    await prisma.$transaction([
+      prisma.emailOtp.updateMany({
+        where: { userId: user.id, usedAt: null },
+        data: { usedAt: now },
+      }),
+      prisma.emailOtp.create({
+        data: {
+          otpHash,
+          userId: user.id,
+          expiresAt: new Date(now.getTime() + OTP_EXPIRY_MS),
+        },
+      }),
+    ]);
+
+    // Fire-and-forget: never block response on email delivery
+    sendOtpEmail(email, otp).catch((err) => {
+      console.error("OTP email delivery error:", err.message);
+    });
 
     return res.status(200).json({ message: genericMessage });
   } catch (error) {
@@ -427,7 +514,6 @@ async function sendOtp(req, res) {
   }
 }
 
-// Verify OTP Validation Schema
 const verifyOtpSchema = z.object({
   email: z.string().trim().toLowerCase().email("Please enter a valid email"),
   otp: z
@@ -436,32 +522,26 @@ const verifyOtpSchema = z.object({
     .regex(/^\d{6}$/, "OTP must be a 6-digit code"),
 });
 
-// Verify Email OTP Function
+// Verify Email OTP Function (atomic attempt claim + conditional consume + anti-enumeration)
 async function verifyOtp(req, res) {
   try {
     const parsed = verifyOtpSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
         error: "Validation failed",
-        details: parsed.error.issues.map((issue) => ({
-          field: issue.path[0],
-          message: issue.message,
-        })),
+        details: formatValidationErrors(parsed.error),
       });
     }
 
     const { email, otp } = parsed.data;
+    const now = new Date();
+
     const user = await prisma.user.findUnique({ where: { email } });
 
-    if (!user) {
+    // Return identical 400 for unknown and already-verified accounts (no enumeration)
+    if (!user || user.emailVerified) {
       return res.status(400).json({
-        error: "Invalid or expired OTP",
-      });
-    }
-
-    if (user.emailVerified) {
-      return res.status(200).json({
-        message: "Email is already verified",
+        error: INVALID_OTP_ERROR,
       });
     }
 
@@ -470,49 +550,66 @@ async function verifyOtp(req, res) {
       orderBy: { createdAt: "desc" },
     });
 
-    if (!otpRecord || otpRecord.expiresAt <= new Date()) {
+    if (!otpRecord || otpRecord.expiresAt <= now) {
       return res.status(400).json({
-        error: "Invalid or expired OTP",
+        error: INVALID_OTP_ERROR,
       });
     }
 
-    if (otpRecord.attempts >= MAX_OTP_ATTEMPTS) {
-      return res.status(429).json({
-        error: "Too many failed attempts. Please request a new OTP.",
+    // Atomically claim one attempt ONLY while unused, unexpired, and attempts < 5
+    const claimed = await prisma.emailOtp.updateMany({
+      where: {
+        id: otpRecord.id,
+        usedAt: null,
+        expiresAt: { gt: now },
+        attempts: { lt: MAX_OTP_ATTEMPTS },
+      },
+      data: { attempts: { increment: 1 } },
+    });
+
+    if (claimed.count !== 1) {
+      return res.status(400).json({
+        error: INVALID_OTP_ERROR,
       });
     }
 
     const isOtpValid = await bcrypt.compare(otp, otpRecord.otpHash);
 
     if (!isOtpValid) {
-      const attempts = otpRecord.attempts + 1;
-      await prisma.emailOtp.update({
-        where: { id: otpRecord.id },
-        data: { attempts },
-      });
-
-      if (attempts >= MAX_OTP_ATTEMPTS) {
-        return res.status(429).json({
-          error: "Too many failed attempts. Please request a new OTP.",
-        });
-      }
-
       return res.status(400).json({
-        error: "Invalid or expired OTP",
+        error: INVALID_OTP_ERROR,
       });
     }
 
-    // Mark email verified and OTP used atomically
-    await prisma.$transaction([
-      prisma.user.update({
+    // Consume OTP atomically via conditional updateMany inside an interactive transaction
+    const verified = await prisma.$transaction(async (tx) => {
+      const consumedAt = new Date();
+      const consumed = await tx.emailOtp.updateMany({
+        where: {
+          id: otpRecord.id,
+          usedAt: null,
+          expiresAt: { gt: consumedAt },
+        },
+        data: { usedAt: consumedAt },
+      });
+
+      if (consumed.count !== 1) {
+        return false;
+      }
+
+      await tx.user.update({
         where: { id: user.id },
         data: { emailVerified: true },
-      }),
-      prisma.emailOtp.update({
-        where: { id: otpRecord.id },
-        data: { usedAt: new Date() },
-      }),
-    ]);
+      });
+
+      return true;
+    });
+
+    if (!verified) {
+      return res.status(400).json({
+        error: INVALID_OTP_ERROR,
+      });
+    }
 
     return res.status(200).json({
       message: "Email verified successfully",
@@ -525,12 +622,11 @@ async function verifyOtp(req, res) {
   }
 }
 
-// Google OAuth Validation Schema
 const googleAuthSchema = z.object({
   idToken: z.string().trim().min(1, "Google ID token is required"),
 });
 
-// Google OAuth Login / Signup Function (same email = 1 account)
+// Google OAuth Login / Signup Function (same email = 1 account, safe unverified linking)
 async function googleAuth(req, res) {
   try {
     if (!config.GOOGLE_CLIENT_ID) {
@@ -539,19 +635,14 @@ async function googleAuth(req, res) {
       });
     }
 
-    // 1. Validate request body
     const parsed = googleAuthSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
         error: "Validation failed",
-        details: parsed.error.issues.map((issue) => ({
-          field: issue.path[0],
-          message: issue.message,
-        })),
+        details: formatValidationErrors(parsed.error),
       });
     }
 
-    // 2. Verify Google ID token with Google's public keys
     let ticket;
     try {
       ticket = await googleClient.verifyIdToken({
@@ -575,7 +666,6 @@ async function googleAuth(req, res) {
     const email = payload.email.trim().toLowerCase();
     const name = payload.name?.trim() || email.split("@")[0];
 
-    // 3. Find existing user by googleId OR email (account linking)
     let user = await prisma.user.findUnique({ where: { googleId } });
 
     if (!user) {
@@ -589,16 +679,35 @@ async function googleAuth(req, res) {
           });
         }
 
-        // Link Google account to existing email/password account
-        user = await prisma.user.update({
-          where: { id: existingByEmail.id },
-          data: {
-            googleId,
-            emailVerified: true,
-          },
-        });
+        if (!existingByEmail.emailVerified) {
+          // Account wasn't verified: clear pre-registered password, revoke sessions,
+          // and delete pending OTPs / reset tokens to prevent pre-account takeover
+          const [updatedUser] = await prisma.$transaction([
+            prisma.user.update({
+              where: { id: existingByEmail.id },
+              data: {
+                googleId,
+                emailVerified: true,
+                passwordHash: null,
+                tokenVersion: { increment: 1 },
+              },
+            }),
+            prisma.emailOtp.deleteMany({
+              where: { userId: existingByEmail.id },
+            }),
+            prisma.passwordResetToken.deleteMany({
+              where: { userId: existingByEmail.id },
+            }),
+          ]);
+          user = updatedUser;
+        } else {
+          // Already-verified account: safe to link Google without removing password
+          user = await prisma.user.update({
+            where: { id: existingByEmail.id },
+            data: { googleId },
+          });
+        }
       } else {
-        // Create brand-new Google user (passwordHash stays null)
         user = await prisma.user.create({
           data: {
             name,
@@ -610,19 +719,8 @@ async function googleAuth(req, res) {
       }
     }
 
-    // 4. Create same JWT token and httpOnly cookie as normal login
-    const token = jwt.sign(
-      { userId: user.id, email: user.email },
-      config.JWT_SECRET,
-      { expiresIn: "7d" }
-    );
-
-    res.cookie("token", token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+    const token = signAuthToken(user);
+    res.cookie("token", token, authCookieOptions());
 
     return res.status(200).json({
       message: "Google sign-in successful",

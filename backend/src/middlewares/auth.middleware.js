@@ -16,7 +16,7 @@ async function authMiddleware(req, res, next) {
     // 2. Verify token signature and expiry
     const decoded = jwt.verify(token, config.JWT_SECRET);
 
-    // 3. Confirm user still exists in DB (never select passwordHash)
+    // 3. Confirm user still exists and tokenVersion matches (never select passwordHash)
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
       select: {
@@ -24,6 +24,7 @@ async function authMiddleware(req, res, next) {
         name: true,
         email: true,
         emailVerified: true,
+        tokenVersion: true,
         createdAt: true,
       },
     });
@@ -34,8 +35,18 @@ async function authMiddleware(req, res, next) {
       });
     }
 
-    // 4. Attach user to request and continue to route handler
-    req.user = user;
+    if (
+      typeof decoded.tokenVersion !== "number" ||
+      decoded.tokenVersion !== user.tokenVersion
+    ) {
+      return res.status(401).json({
+        error: "Invalid or expired token. Please log in again.",
+      });
+    }
+
+    // 4. Attach safe user fields (omit tokenVersion) and continue
+    const { tokenVersion, ...safeUser } = user;
+    req.user = safeUser;
     next();
   } catch (error) {
     if (

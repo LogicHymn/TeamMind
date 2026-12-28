@@ -14,6 +14,7 @@ model User {
   passwordHash        String? // ? = khali ho sakta hai (Google user)
   googleId            String?   @unique // Google login ke liye
   emailVerified       Boolean   @default(false) // OTP ke baad true
+  tokenVersion        Int       @default(0) // JWT revoke karne ke liye (reset password par +1)
   failedLoginAttempts Int       @default(0) // galat password ki ginti
   lockedUntil         DateTime? // account kab tak locked
   createdAt           DateTime  @default(now()) // kab bana

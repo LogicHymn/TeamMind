@@ -525,3 +525,61 @@ Yahan har commit ke baad likhenge ki **kya kiya aur kyu kiya**, taaki future mei
 
 #### Agla Step (Tomorrow — Day 4)
 - **Simple Auth + Workspace Frontend:** Landing Page, Register, Login (Real Google button!), OTP Verification, Forgot/Reset Password, aur Protected Dashboard!
+
+
+---
+
+### Day 3 (Part 6) — Auth Security Hardening (Fixes 1–10) (2026-12-27)
+
+**Phase:** Phase 1 — TeamSync (Current Actual Behavior)
+
+> **Note:** Below overrides the earlier Day 2 / Day 3 prototype behavior wherever responses changed (e.g., `login` now returns generic `401` instead of `423`/`400`, `verify-otp` returns generic `400` instead of `429`/`200`, and `register` now sends an OTP asynchronously).
+
+#### What Was Implemented
+1. **Token Revocation (`tokenVersion`):**
+   - Added `tokenVersion Int @default(0)` to `User` in `backend/prisma/schema.prisma`.
+   - Included `tokenVersion` in every JWT (`login` & `googleAuth`), verified strictly in `authMiddleware` (omitted from `req.user`), and incremented on `resetPassword`. Legacy JWTs missing a numeric `tokenVersion` are rejected with `401`.
+2. **Google Linking Takeover Protection & Verified Reset:**
+   - When Google OAuth links to an existing account with `emailVerified === false`, a transaction sets `googleId`, `emailVerified: true`, `passwordHash: null`, increments `tokenVersion`, and deletes that user's `emailOtps` and `passwordResetTokens`.
+   - Already-verified accounts keep their `passwordHash` and active sessions when linking Google.
+   - `resetPassword` also sets `emailVerified: true`.
+3. **Rate Limiting, OTP Cooldown/Cap & `trust proxy`:**
+   - Added `backend/src/middlewares/rateLimit.middleware.js` using `express-rate-limit` (IPv6-safe `ipKeyGenerator`) limiting by **IP and normalized email** on `login`, `register`, `forgot-password`, `reset-password`, `send-otp`, and `verify-otp`.
+   - `sendOtp` now **invalidates** previous unused OTPs (`usedAt = now`) instead of deleting them so history powers a **60s resend cooldown** and **24h daily cap (5 OTPs/day)** while returning the exact same generic `200` message.
+   - `TRUST_PROXY` accepts only an explicit non-negative integer hop count (default `0`, **never** `"true"`).
+   - **Calibrating `TRUST_PROXY` for Vercel → Render:** after deploying, temporarily set `ENABLE_IP_DEBUG="true"`, hit `GET /api/debug/ip` to inspect `ip`, `ips`, and `xForwardedFor`, set `TRUST_PROXY` to the exact hop count, then set `ENABLE_IP_DEBUG="false"` immediately.
+4. **Race Conditions Fixed:**
+   - `login`: atomic `failedLoginAttempts: { increment: 1 }`, conditional lock update, expired-lock atomic clear, and conditional reset on valid password (rejecting if locked concurrently during `bcrypt.compare`).
+   - `verifyOtp`: atomically claims one attempt via `updateMany` (`usedAt: null`, `expiresAt > now`, `attempts < 5`) *before* `bcrypt.compare`, then consumes the OTP via conditional `updateMany` inside an interactive `prisma.$transaction(async (tx) => ...)`.
+   - `resetPassword`: consumes the reset token via conditional `updateMany` (`usedAt: null`, `expiresAt > now`) inside an interactive transaction and proceeds only if `count === 1`.
+5. **Email Enumeration Protection:**
+   - `login`: runs a dummy `bcrypt.compare` against a precomputed hash for unknown, Google-only, and **locked** accounts (even if the submitted password is correct!) and returns the identical `401 { "error": "Invalid email or password" }` in every case.
+   - `verifyOtp`: returns the identical `400 { "error": "Invalid or expired OTP" }` for unknown, already verified, wrong, expired, and over-limit cases.
+   - `register`: intentionally keeps `409 Conflict`.
+6. **Email Delivery (Resend HTTP API):**
+   - Added `backend/src/utils/email.js` using `resend` (no SMTP). Env vars documented in `backend/.env.example`: `RESEND_API_KEY`, `EMAIL_FROM`, `CLIENT_URL`.
+   - `register` now creates an initial OTP atomically and calls `sendOtpEmail` **fire-and-forget** (response never waits for delivery). `forgotPassword` and `sendOtp` also send asynchronously.
+   - Plain OTPs and reset tokens/links are logged **only** when `NODE_ENV === "development"`.
+7. **Email Verification Enforcement:**
+   - Added `backend/src/middlewares/verified.middleware.js` (`requireVerifiedEmail`, returns `403` when `!req.user.emailVerified`).
+   - Applied to all `/api/workspaces` routes (`router.use(authMiddleware, requireVerifiedEmail)`).
+   - **Rule for future features:** invite acceptance and auto-join endpoints **must** also apply `requireVerifiedEmail`.
+8. **Deployment Cookies & Same-Origin `/api` Proxy:**
+   - Auth cookie keeps `httpOnly: true`, `sameSite: "lax"`, `secure: process.env.NODE_ENV === "production"`, `maxAge: 7 days`.
+   - Added `/api` dev proxy to `frontend/vite.config.js` (`http://localhost:3000`).
+   - Added `frontend/vercel.json` rewrite template (`/api/:path*` → Render backend placeholder + SPA fallback).
+   - **Frontend rule:** call relative paths like `/api/auth/login` with `credentials: "include"` so cookies stay first-party in both Vite dev and Vercel production.
+9. **Helmet:**
+   - Mounted `app.use(helmet())` in `backend/src/app.js`.
+10. **Automated Security Tests (`Vitest` + `Supertest`):**
+    - Added `backend/vitest.config.js`, `backend/tests/dbGuard.js` (aborts if `TEST_DATABASE_URL` is missing or resolves to the same DB as `NEON_URI`, including **pooled vs direct** Neon URLs by stripping `-pooler`), and `backend/tests/auth.security.test.js` covering fixes 1–9 including parallel `Promise.all` race tests, with Resend and Google verification mocked.
+    - Added `"test": "vitest run"` script to `backend/package.json`.
+
+#### Frontend Checklist for Unverified Users
+Because `register` does **not** log users in and workspace routes return **`403`**:
+1. After `POST /api/auth/register` (`201`), redirect the user to `/verify-otp` (passing their email in state/query, never a password).
+2. Show a 6-digit OTP input calling `POST /api/auth/verify-otp` and a **Resend OTP** button calling `POST /api/auth/send-otp` (disable the resend button for 60 seconds in UI to match the backend cooldown; handle generic `200` calmly without revealing account state).
+3. After `verify-otp` succeeds (`200`), redirect to `/login` so they sign in cleanly.
+4. If an unverified user logs in via email/password (`user.emailVerified === false` in `/login` or `/me`), show a **"Verify your email"** banner/redirect to `/verify-otp` instead of opening workspace screens.
+5. On any `403` from `/api/workspaces/*` (or future invite acceptance / auto-join routes) with an unverified user, redirect them to `/verify-otp` (while showing normal permission errors for verified users who lack a workspace role).
+6. For Google Sign-In users (`emailVerified: true`), skip OTP and go straight to `/dashboard`.

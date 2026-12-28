@@ -11,17 +11,25 @@ const {
   googleAuth,
 } = require("../controllers/auth.controller");
 const authMiddleware = require("../middlewares/auth.middleware");
+const {
+  loginLimiter,
+  registerLimiter,
+  forgotPasswordLimiter,
+  resetPasswordLimiter,
+  sendOtpLimiter,
+  verifyOtpLimiter,
+} = require("../middlewares/rateLimit.middleware");
 
 const router = express.Router();
 
-router.post("/register", register);
-router.post("/login", login);
+router.post("/register", registerLimiter, register);
+router.post("/login", loginLimiter, login);
 router.post("/logout", logout);
 router.get("/me", authMiddleware, getMe);
-router.post("/forgot-password", forgotPassword);
-router.post("/reset-password", resetPassword);
-router.post("/send-otp", sendOtp);
-router.post("/verify-otp", verifyOtp);
+router.post("/forgot-password", forgotPasswordLimiter, forgotPassword);
+router.post("/reset-password", resetPasswordLimiter, resetPassword);
+router.post("/send-otp", sendOtpLimiter, sendOtp);
+router.post("/verify-otp", verifyOtpLimiter, verifyOtp);
 router.post("/google", googleAuth);
 
 module.exports = router;
