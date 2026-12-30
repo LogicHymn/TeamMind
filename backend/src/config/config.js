@@ -28,6 +28,10 @@ const config = {
   CLIENT_URL: process.env.CLIENT_URL || "http://localhost:5173",
   RESEND_API_KEY: process.env.RESEND_API_KEY,
   EMAIL_FROM: process.env.EMAIL_FROM || "TeamMind <onboarding@resend.dev>",
+  GMAIL_USER: process.env.GMAIL_USER,
+  GMAIL_APP_PASSWORD: process.env.GMAIL_APP_PASSWORD
+    ? process.env.GMAIL_APP_PASSWORD.replace(/\s+/g, "")
+    : undefined,
   TRUST_PROXY: parseTrustProxy(process.env.TRUST_PROXY),
   ENABLE_IP_DEBUG: process.env.ENABLE_IP_DEBUG === "true",
 };

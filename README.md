@@ -583,3 +583,40 @@ Because `register` does **not** log users in and workspace routes return **`403`
 4. If an unverified user logs in via email/password (`user.emailVerified === false` in `/login` or `/me`), show a **"Verify your email"** banner/redirect to `/verify-otp` instead of opening workspace screens.
 5. On any `403` from `/api/workspaces/*` (or future invite acceptance / auto-join routes) with an unverified user, redirect them to `/verify-otp` (while showing normal permission errors for verified users who lack a workspace role).
 6. For Google Sign-In users (`emailVerified: true`), skip OTP and go straight to `/dashboard`.
+
+
+---
+
+### Day 4 — Auth + Dashboard Frontend & Gmail SMTP Fallback (2026-12-30)
+
+**Phase:** Phase 1 — TeamSync (Frontend UI + Email Delivery)
+
+#### Kya kiya aur kyu kiya?
+- **Complete Auth + Dashboard Frontend banaya (`frontend/`, Tailwind CSS v4 + React Router):**
+  - Clean cool-light Swiss minimal design system inspired by `pengon.dev` (`#f2f3f5` canvas grid, white hairline-bordered cards, `#0f1f3d` navy ink, `#2563eb` bright blue CTAs, `Geist` + `Instrument Serif` italic + `Geist Mono`).
+  - **Relative `/api/...` URLs only** (`frontend/src/lib/api.js`) with `credentials: "include"` — zero hardcoded `localhost:3000`, so `httpOnly` JWT cookies work cleanly through Vite's dev proxy and Vercel production rewrites.
+- **Pages & Flows Built:**
+  - `/` (`LandingPage.jsx`) — Hero with halftone dot accents, framed TeamSync + IntelliDocs preview window, capabilities, RAG pipeline, security guarantees, FAQ accordion, and CTA/footer.
+  - `/register` (`RegisterPage.jsx`) — `POST /api/auth/register` → redirects to `/verify-otp` passing only email (never password), plus real Google button.
+  - `/verify-otp` (`VerifyOtpPage.jsx`) — 6-digit OTP input (`OtpInput.jsx` with paste/autofill/arrow navigation), `POST /api/auth/verify-otp`, and `POST /api/auth/send-otp` with **60s resend cooldown**. Redirects to `/login` after verification (or `/dashboard` if already logged in).
+  - `/login` (`LoginPage.jsx`) — `POST /api/auth/login` + real Google button (`GoogleAuthButton.jsx`). Unverified email users redirect to `/verify-otp`; Google/verified users go straight to `/dashboard`.
+  - `/forgot-password` & `/reset-password` — Generic non-enumerating recovery request and token-based password reset (with `?token=...` parsing and confirmation).
+  - `/dashboard` (`DashboardPage.jsx`) — Protected by `ProtectedRoute.jsx` (blocks unauthenticated & unverified users). Shows TeamSync / IntelliDocs overview + live workspace management (`GET/POST /api/workspaces`, `GET /api/workspaces/:id`, `PATCH` role, `DELETE` member with last-admin guardrail handling).
+- **UI Polish:**
+  - **Create Workspace Pop-up Modal (`CreateWorkspaceModal.jsx`):** Clicking **`+ New workspace`** opens a centered dialog over a dimmed/blurred backdrop with live character count, role permission summary cards (`ADMIN`, `MEMBER`, `VIEWER`), `Escape`/backdrop close, and scroll lock.
+  - **Show/Hide Password Toggle (`PasswordInput.jsx`):** Reusable password input with `"Enter password"` placeholder and eye toggle across Login, Register, and Reset Password.
+  - **Safe Google OAuth Wrapper (`GoogleAuthButton.jsx`):** Renders the live `@react-oauth/google` `<GoogleLogin />` button when `VITE_GOOGLE_CLIENT_ID` is set in `frontend/.env`, and falls back gracefully when unset.
+- **Email Delivery — Gmail SMTP Fallback (`backend/`):**
+  - Installed `nodemailer` and added optional `GMAIL_USER` / `GMAIL_APP_PASSWORD` (spaces auto-stripped) in `backend/src/config/config.js` and `backend/.env.example`.
+  - Updated `backend/src/utils/email.js` with priority: **Gmail SMTP** (sends OTP & reset emails to *any* recipient in local dev without a verified custom domain) → **Resend HTTP API** fallback (recommended for production on Render) → dev warning fallback.
+  - Added clean HTML templates for OTP verification and password reset emails while keeping the exact `{ sendOtpEmail, sendPasswordResetEmail }` export contract (tests remain compatible).
+
+#### Aaj jo cheezein / gotchas seekhe (Next project mein yaad rakhna!)
+- **Root vs folder `.env`:** Backend reads `backend/.env` (`GOOGLE_CLIENT_ID`, `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `RESEND_API_KEY`, `NODE_ENV`), and Vite reads `frontend/.env` (`VITE_GOOGLE_CLIENT_ID`). `.env` changes require a **full server restart** (`Ctrl+C` → `npm run dev`; `nodemon` `rs` does not reload `.env`).
+- **Google OAuth `no registered origin`:** Always add exact `http://localhost:5173` (no trailing `/`) under **Authorized JavaScript origins** (not Redirect URIs) in Google Cloud Console; disable Brave Shields on `localhost:5173` if it strips headers/cookies.
+- **Resend free tier vs Gmail SMTP:** Without a verified domain, Resend (`onboarding@resend.dev`) rejects `@gmail.com` senders and only delivers to the Resend account owner email. For testing with any recipient locally, use Gmail SMTP with a **16-character App Password** (normal Gmail passwords are rejected by Google SMTP).
+- **Email dev logs:** `backend/src/utils/email.js` checks `process.env.NODE_ENV === "development"` directly, so `NODE_ENV="development"` must be present in `backend/.env`.
+
+#### Agla Step (Day 5)
+- **Team Invites:** Email invite (`Pending` / `Accepted`), auto-join on sign-up, expiring & revocable WhatsApp invite links (never granting `ADMIN`).
+- **Small UX polish:** Only start the 60s resend cooldown on `/verify-otp` when redirected from `/register` (not `/login`), and show a clean "Missing reset link" state when `/reset-password` is opened without `?token=...`.
