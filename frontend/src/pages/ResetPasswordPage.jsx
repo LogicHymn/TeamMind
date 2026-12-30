@@ -117,7 +117,6 @@ export function ResetPasswordPage() {
                 autoComplete="new-password"
                 required
                 minLength={8}
-                maxLength={72}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 placeholder="Enter password (min. 8 characters)"
@@ -133,7 +132,6 @@ export function ResetPasswordPage() {
                 autoComplete="new-password"
                 required
                 minLength={8}
-                maxLength={72}
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 placeholder="Re-enter password"

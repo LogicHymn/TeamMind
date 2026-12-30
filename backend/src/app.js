@@ -3,6 +3,7 @@ const helmet = require("helmet");
 const cors = require("cors");
 const cookieParser = require("cookie-parser");
 const config = require("./config/config");
+const { requireProxySecret } = require("./middlewares/proxySecret.middleware");
 const authRoutes = require("./routes/auth.routes");
 const workspaceRoutes = require("./routes/workspace.routes");
 
@@ -26,9 +27,13 @@ app.use(
 app.use(express.json());
 app.use(cookieParser());
 
+// Health check stays reachable directly (e.g. Render health checks)
 app.get("/", (req, res) => {
   res.send("TeamMind Service is up and running");
 });
+
+// Reject direct origin requests to /api when PROXY_SECRET is configured
+app.use("/api", requireProxySecret);
 
 // Temporary opt-in endpoint to calibrate TRUST_PROXY hop count after deployment.
 // Enable with ENABLE_IP_DEBUG=true, inspect response, set TRUST_PROXY, then disable immediately.

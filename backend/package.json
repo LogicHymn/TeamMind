@@ -13,8 +13,8 @@
     "url": "git+https://github.com/LogicHymn/TeamMind.git"
   },
   "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "author": "Shlok Gupta (LogicHymn) <https://github.com/LogicHymn/TeamMind>",
+  "license": "UNLICENSED",
   "type": "commonjs",
   "bugs": {
     "url": "https://github.com/LogicHymn/TeamMind/issues"

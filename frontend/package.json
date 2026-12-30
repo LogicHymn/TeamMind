@@ -2,6 +2,8 @@
   "name": "teammind-frontend",
   "private": true,
   "version": "1.0.0",
+  "author": "Shlok Gupta (LogicHymn) <https://github.com/LogicHymn/TeamMind>",
+  "license": "UNLICENSED",
   "type": "module",
   "scripts": {
     "dev": "vite",

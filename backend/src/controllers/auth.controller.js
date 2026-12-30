@@ -12,15 +12,19 @@ const googleClient = new OAuth2Client(config.GOOGLE_CLIENT_ID);
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCK_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 const RESET_TOKEN_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes
+const SET_PASSWORD_TOKEN_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes
 const OTP_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_OTP_ATTEMPTS = 5;
 const OTP_RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
 const MAX_OTPS_PER_DAY = 5;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+const BCRYPT_MAX_BYTES = 72;
 
 const INVALID_CREDENTIALS_ERROR = "Invalid email or password";
 const INVALID_OTP_ERROR = "Invalid or expired OTP";
 const INVALID_RESET_TOKEN_ERROR = "Invalid or expired reset token";
+const INVALID_SET_PASSWORD_ERROR =
+  "Password setup session is invalid or expired. Please verify your email or reset your password.";
 
 // Precomputed dummy hash for constant-time comparison when user has no usable password
 const DUMMY_PASSWORD_HASH = bcrypt.hashSync(
@@ -57,6 +61,16 @@ function authCookieOptions() {
   };
 }
 
+function setPasswordCookieOptions() {
+  return {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    path: "/api/auth",
+    maxAge: SET_PASSWORD_TOKEN_EXPIRY_MS,
+  };
+}
+
 function formatValidationErrors(zodError) {
   return zodError.issues.map((issue) => ({
     field: issue.path[0],
@@ -64,7 +78,71 @@ function formatValidationErrors(zodError) {
   }));
 }
 
+// bcrypt truncates silently past 72 UTF-8 bytes (emojis/non-ASCII take multiple bytes)
+const passwordSchema = z
+  .string()
+  .min(8, "Password must be at least 8 characters")
+  .refine(
+    (value) => Buffer.byteLength(value, "utf8") <= BCRYPT_MAX_BYTES,
+    "Password must be at most 72 bytes (emojis and special characters count as multiple bytes)"
+  );
+
+// Shared helper: enforces 60s resend cooldown and 24h daily cap without deleting history
+async function issueOtpIfAllowed(userId, email) {
+  const now = new Date();
+
+  const latestOtp = await prisma.emailOtp.findFirst({
+    where: { userId },
+    orderBy: { createdAt: "desc" },
+    select: { createdAt: true },
+  });
+
+  if (
+    latestOtp &&
+    now.getTime() - latestOtp.createdAt.getTime() < OTP_RESEND_COOLDOWN_MS
+  ) {
+    return { sent: false, reason: "cooldown" };
+  }
+
+  const dailyCount = await prisma.emailOtp.count({
+    where: {
+      userId,
+      createdAt: { gte: new Date(now.getTime() - ONE_DAY_MS) },
+    },
+  });
+
+  if (dailyCount >= MAX_OTPS_PER_DAY) {
+    return { sent: false, reason: "daily_cap" };
+  }
+
+  const otp = generateOtp();
+  const otpHash = await bcrypt.hash(otp, 10);
+
+  // Invalidate older unused OTPs instead of deleting (preserves cooldown & daily cap history)
+  await prisma.$transaction([
+    prisma.emailOtp.updateMany({
+      where: { userId, usedAt: null },
+      data: { usedAt: now },
+    }),
+    prisma.emailOtp.create({
+      data: {
+        otpHash,
+        userId,
+        expiresAt: new Date(now.getTime() + OTP_EXPIRY_MS),
+      },
+    }),
+  ]);
+
+  // Fire-and-forget: never block response on email delivery
+  sendOtpEmail(email, otp).catch((err) => {
+    console.error("OTP email delivery error:", err.message);
+  });
+
+  return { sent: true };
+}
+
 // Validation Schemas
+// Option B: Register accepts name + email ONLY. Password is set after OTP verification.
 const registerSchema = z.object({
   name: z
     .string()
@@ -72,13 +150,9 @@ const registerSchema = z.object({
     .min(2, "Name must be at least 2 characters")
     .max(100, "Name must be at most 100 characters"),
   email: z.string().trim().toLowerCase().email("Please enter a valid email"),
-  password: z
-    .string()
-    .min(8, "Password must be at least 8 characters")
-    .max(72, "Password must be at most 72 characters"),
 });
 
-// Register Function (sends initial OTP asynchronously; does NOT log user in)
+// Register Function (no password stored before OTP; re-registering unverified email wipes old password & resends OTP)
 async function register(req, res) {
   try {
     const parsed = registerSchema.safeParse(req.body);
@@ -89,29 +163,52 @@ async function register(req, res) {
       });
     }
 
-    const { name, email, password } = parsed.data;
+    const { name, email } = parsed.data;
 
     const existingUser = await prisma.user.findUnique({
       where: { email },
-      select: { id: true },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        emailVerified: true,
+        createdAt: true,
+      },
     });
 
     if (existingUser) {
-      return res.status(409).json({
-        error: "Email is already registered",
+      if (existingUser.emailVerified) {
+        return res.status(409).json({
+          error: "Email is already registered",
+        });
+      }
+
+      // Existing unverified account: wipe any legacy passwordHash & revoke old sessions
+      await prisma.user.update({
+        where: { id: existingUser.id },
+        data: {
+          passwordHash: null,
+          tokenVersion: { increment: 1 },
+        },
+      });
+
+      await issueOtpIfAllowed(existingUser.id, existingUser.email);
+
+      return res.status(200).json({
+        message: "Please verify your email with the OTP sent.",
+        user: existingUser,
       });
     }
 
-    const passwordHash = await bcrypt.hash(password, 10);
     const otp = generateOtp();
     const otpHash = await bcrypt.hash(otp, 10);
 
-    // Create user and initial verification OTP atomically
+    // Create user (passwordHash null) and initial verification OTP atomically
     const user = await prisma.user.create({
       data: {
         name,
         email,
-        passwordHash,
+        passwordHash: null,
         emailOtps: {
           create: {
             otpHash,
@@ -134,7 +231,7 @@ async function register(req, res) {
     });
 
     return res.status(201).json({
-      message: "User registered successfully. Please verify your email with the OTP sent.",
+      message: "Please verify your email with the OTP sent.",
       user,
     });
   } catch (error) {
@@ -175,7 +272,7 @@ async function login(req, res) {
       where: { email },
     });
 
-    // Unknown email or Google-only user: run dummy bcrypt compare and return generic 401
+    // Unknown email or no password (Google-only / pending setup): dummy compare + generic 401
     if (!user || !user.passwordHash) {
       await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
       return res.status(401).json({
@@ -272,7 +369,7 @@ async function login(req, res) {
   }
 }
 
-// Logout Function
+// Logout Function (clears browser cookie)
 function logout(req, res) {
   res.clearCookie("token", {
     httpOnly: true,
@@ -283,6 +380,31 @@ function logout(req, res) {
   return res.status(200).json({
     message: "Logout successful",
   });
+}
+
+// Logout From All Devices (revokes every active JWT via tokenVersion)
+async function logoutAll(req, res) {
+  try {
+    await prisma.user.update({
+      where: { id: req.user.id },
+      data: { tokenVersion: { increment: 1 } },
+    });
+
+    res.clearCookie("token", {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "lax",
+    });
+
+    return res.status(200).json({
+      message: "Logged out from all devices",
+    });
+  } catch (error) {
+    console.error("Logout all error:", error);
+    return res.status(500).json({
+      error: "Internal server error",
+    });
+  }
 }
 
 // Get Current Logged-in User
@@ -349,10 +471,7 @@ async function forgotPassword(req, res) {
 
 const resetPasswordSchema = z.object({
   token: z.string().trim().min(1, "Reset token is required"),
-  newPassword: z
-    .string()
-    .min(8, "Password must be at least 8 characters")
-    .max(72, "Password must be at most 72 characters"),
+  newPassword: passwordSchema,
 });
 
 // Reset Password Function (interactive transaction + conditional consume)
@@ -454,56 +573,7 @@ async function sendOtp(req, res) {
       return res.status(200).json({ message: genericMessage });
     }
 
-    const now = new Date();
-
-    // Check 60s resend cooldown using history (including invalidated OTP rows)
-    const latestOtp = await prisma.emailOtp.findFirst({
-      where: { userId: user.id },
-      orderBy: { createdAt: "desc" },
-      select: { createdAt: true },
-    });
-
-    if (
-      latestOtp &&
-      now.getTime() - latestOtp.createdAt.getTime() < OTP_RESEND_COOLDOWN_MS
-    ) {
-      return res.status(200).json({ message: genericMessage });
-    }
-
-    // Check 24-hour daily cap
-    const dailyCount = await prisma.emailOtp.count({
-      where: {
-        userId: user.id,
-        createdAt: { gte: new Date(now.getTime() - ONE_DAY_MS) },
-      },
-    });
-
-    if (dailyCount >= MAX_OTPS_PER_DAY) {
-      return res.status(200).json({ message: genericMessage });
-    }
-
-    const otp = generateOtp();
-    const otpHash = await bcrypt.hash(otp, 10);
-
-    // Invalidate older unused OTPs instead of deleting (preserves cooldown & daily cap history)
-    await prisma.$transaction([
-      prisma.emailOtp.updateMany({
-        where: { userId: user.id, usedAt: null },
-        data: { usedAt: now },
-      }),
-      prisma.emailOtp.create({
-        data: {
-          otpHash,
-          userId: user.id,
-          expiresAt: new Date(now.getTime() + OTP_EXPIRY_MS),
-        },
-      }),
-    ]);
-
-    // Fire-and-forget: never block response on email delivery
-    sendOtpEmail(email, otp).catch((err) => {
-      console.error("OTP email delivery error:", err.message);
-    });
+    await issueOtpIfAllowed(user.id, email);
 
     return res.status(200).json({ message: genericMessage });
   } catch (error) {
@@ -522,7 +592,7 @@ const verifyOtpSchema = z.object({
     .regex(/^\d{6}$/, "OTP must be a 6-digit code"),
 });
 
-// Verify Email OTP Function (atomic attempt claim + conditional consume + anti-enumeration)
+// Verify Email OTP Function (atomic attempt claim + wipes legacy passwordHash + issues setPasswordToken cookie)
 async function verifyOtp(req, res) {
   try {
     const parsed = verifyOtpSchema.safeParse(req.body);
@@ -581,7 +651,11 @@ async function verifyOtp(req, res) {
       });
     }
 
-    // Consume OTP atomically via conditional updateMany inside an interactive transaction
+    const rawSetPasswordToken = crypto.randomBytes(32).toString("hex");
+    const setPasswordTokenHash = hashToken(rawSetPasswordToken);
+
+    // Consume OTP atomically, mark email verified, wipe any pre-existing passwordHash,
+    // revoke old sessions, and issue a single-use hashed set-password token
     const verified = await prisma.$transaction(async (tx) => {
       const consumedAt = new Date();
       const consumed = await tx.emailOtp.updateMany({
@@ -599,7 +673,23 @@ async function verifyOtp(req, res) {
 
       await tx.user.update({
         where: { id: user.id },
-        data: { emailVerified: true },
+        data: {
+          emailVerified: true,
+          passwordHash: null,
+          tokenVersion: { increment: 1 },
+        },
+      });
+
+      await tx.passwordResetToken.deleteMany({
+        where: { userId: user.id, usedAt: null },
+      });
+
+      await tx.passwordResetToken.create({
+        data: {
+          tokenHash: setPasswordTokenHash,
+          userId: user.id,
+          expiresAt: new Date(consumedAt.getTime() + SET_PASSWORD_TOKEN_EXPIRY_MS),
+        },
       });
 
       return true;
@@ -611,11 +701,108 @@ async function verifyOtp(req, res) {
       });
     }
 
+    res.cookie(
+      "setPasswordToken",
+      rawSetPasswordToken,
+      setPasswordCookieOptions()
+    );
+
     return res.status(200).json({
-      message: "Email verified successfully",
+      message: "Email verified successfully. Please set your password.",
+      needsPassword: true,
     });
   } catch (error) {
     console.error("Verify OTP error:", error);
+    return res.status(500).json({
+      error: "Internal server error",
+    });
+  }
+}
+
+const setPasswordSchema = z.object({
+  password: passwordSchema,
+});
+
+// Set Password Function (Option B — consumes httpOnly setPasswordToken cookie atomically)
+async function setPassword(req, res) {
+  try {
+    const parsed = setPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: "Validation failed",
+        details: formatValidationErrors(parsed.error),
+      });
+    }
+
+    const rawToken = req.cookies?.setPasswordToken;
+    if (!rawToken || typeof rawToken !== "string") {
+      return res.status(401).json({
+        error: INVALID_SET_PASSWORD_ERROR,
+      });
+    }
+
+    const tokenHash = hashToken(rawToken);
+    const now = new Date();
+
+    const tokenRecord = await prisma.passwordResetToken.findUnique({
+      where: { tokenHash },
+    });
+
+    if (!tokenRecord || tokenRecord.usedAt || tokenRecord.expiresAt <= now) {
+      return res.status(401).json({
+        error: INVALID_SET_PASSWORD_ERROR,
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(parsed.data.password, 10);
+
+    const completed = await prisma.$transaction(async (tx) => {
+      const consumedAt = new Date();
+      const consumed = await tx.passwordResetToken.updateMany({
+        where: {
+          id: tokenRecord.id,
+          usedAt: null,
+          expiresAt: { gt: consumedAt },
+        },
+        data: { usedAt: consumedAt },
+      });
+
+      if (consumed.count !== 1) {
+        return false;
+      }
+
+      await tx.user.update({
+        where: { id: tokenRecord.userId },
+        data: {
+          passwordHash,
+          emailVerified: true,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+          tokenVersion: { increment: 1 },
+        },
+      });
+
+      return true;
+    });
+
+    if (!completed) {
+      return res.status(401).json({
+        error: INVALID_SET_PASSWORD_ERROR,
+      });
+    }
+
+    res.clearCookie("setPasswordToken", {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "lax",
+      path: "/api/auth",
+    });
+
+    return res.status(200).json({
+      message: "Password set successfully. Please log in.",
+    });
+  } catch (error) {
+    console.error("Set password error:", error);
     return res.status(500).json({
       error: "Internal server error",
     });
@@ -626,7 +813,7 @@ const googleAuthSchema = z.object({
   idToken: z.string().trim().min(1, "Google ID token is required"),
 });
 
-// Google OAuth Login / Signup Function (same email = 1 account, safe unverified linking)
+// Google OAuth Login / Signup Function (looks up by googleId first; links only trusted Google domains)
 async function googleAuth(req, res) {
   try {
     if (!config.GOOGLE_CLIENT_ID) {
@@ -666,16 +853,26 @@ async function googleAuth(req, res) {
     const email = payload.email.trim().toLowerCase();
     const name = payload.name?.trim() || email.split("@")[0];
 
+    // 1. Always look up by googleId first
     let user = await prisma.user.findUnique({ where: { googleId } });
 
     if (!user) {
       const existingByEmail = await prisma.user.findUnique({ where: { email } });
 
       if (existingByEmail) {
-        // Prevent hijacking if linked to a different Google account
         if (existingByEmail.googleId && existingByEmail.googleId !== googleId) {
           return res.status(409).json({
             error: "This email is already linked to a different Google account.",
+          });
+        }
+
+        // Only auto-link by email for @gmail.com or verified Google Workspace (hd claim)
+        const isTrustedGoogleDomain =
+          email.endsWith("@gmail.com") || Boolean(payload.hd);
+        if (!isTrustedGoogleDomain) {
+          return res.status(403).json({
+            error:
+              "Cannot automatically link a Google account for this email domain. Please confirm ownership with your password or reset it first.",
           });
         }
 
@@ -701,7 +898,7 @@ async function googleAuth(req, res) {
           ]);
           user = updatedUser;
         } else {
-          // Already-verified account: safe to link Google without removing password
+          // Already-verified trusted Google account: safe to link without removing password
           user = await prisma.user.update({
             where: { id: existingByEmail.id },
             data: { googleId },
@@ -743,10 +940,13 @@ module.exports = {
   register,
   login,
   logout,
+  logoutAll,
   getMe,
   forgotPassword,
   resetPassword,
   sendOtp,
   verifyOtp,
+  setPassword,
   googleAuth,
+  passwordSchema,
 };

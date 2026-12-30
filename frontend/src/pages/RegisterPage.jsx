@@ -3,14 +3,12 @@ import { Link, useNavigate } from "react-router-dom";
 import { AuthLayout } from "../components/AuthLayout";
 import { Alert } from "../components/Alert";
 import { GoogleAuthButton } from "../components/GoogleAuthButton";
-import { PasswordInput } from "../components/PasswordInput";
 import { apiRequest } from "../lib/api";
 
 export function RegisterPage() {
   const navigate = useNavigate();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [fieldErrors, setFieldErrors] = useState({});
   const [submitting, setSubmitting] = useState(false);
@@ -25,15 +23,15 @@ export function RegisterPage() {
       const normalizedEmail = email.trim().toLowerCase();
       await apiRequest("/api/auth/register", {
         method: "POST",
-        body: { name: name.trim(), email: normalizedEmail, password },
+        body: { name: name.trim(), email: normalizedEmail },
       });
 
-      // Register never logs users in; pass only email (never password) to /verify-otp
+      // Option B: password is set only AFTER OTP verification
       navigate(`/verify-otp?email=${encodeURIComponent(normalizedEmail)}`, {
         replace: true,
         state: {
           email: normalizedEmail,
-          notice: "Account created. Enter the 6-digit code sent to your email.",
+          notice: "Enter the 6-digit code sent to your email to continue.",
         },
       });
     } catch (err) {
@@ -61,7 +59,7 @@ export function RegisterPage() {
           </span>
         </>
       }
-      subtitle="Verify your email once to unlock TeamSync workspaces."
+      subtitle="Verify your email first, then choose your password."
       footer={
         <>
           Already have an account?{" "}
@@ -123,31 +121,12 @@ export function RegisterPage() {
             )}
           </div>
 
-          <div>
-            <label htmlFor="password" className="mb-1.5 block text-[13px] font-medium text-navy">
-              Password
-            </label>
-            <PasswordInput
-              id="password"
-              autoComplete="new-password"
-              required
-              minLength={8}
-              maxLength={72}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Enter password (min. 8 characters)"
-            />
-            {fieldErrors.password && (
-              <p className="mt-1 text-[12px] text-danger-ink">{fieldErrors.password}</p>
-            )}
-          </div>
-
           <button
             type="submit"
             disabled={submitting}
             className="mt-1 inline-flex h-10 w-full items-center justify-center rounded-lg bg-brand px-5 text-[14px] font-medium text-white shadow-soft transition-colors hover:bg-brand-hover disabled:opacity-60"
           >
-            {submitting ? "Creating account…" : "Create account"}
+            {submitting ? "Sending verification code…" : "Continue with email"}
           </button>
         </form>
       </div>

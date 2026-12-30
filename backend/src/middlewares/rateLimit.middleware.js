@@ -79,6 +79,14 @@ const resetPasswordEmailLimiter = createLimiter({
   message: TOO_MANY_REQUESTS,
 });
 
+// Set password (Option B, post-OTP): limit by IP
+const setPasswordIpLimiter = createLimiter({
+  windowMs: FIFTEEN_MIN_MS,
+  limit: 15,
+  keyGenerator: (req) => ipKeyGenerator(req.ip),
+  message: TOO_MANY_REQUESTS,
+});
+
 // Send OTP: limit by IP and by email (in addition to 60s cooldown + daily cap in controller)
 const sendOtpIpLimiter = createLimiter({
   windowMs: FIFTEEN_MIN_MS,
@@ -112,6 +120,7 @@ module.exports = {
   registerLimiter: [registerIpLimiter, registerEmailLimiter],
   forgotPasswordLimiter: [forgotPasswordIpLimiter, forgotPasswordEmailLimiter],
   resetPasswordLimiter: [resetPasswordIpLimiter, resetPasswordEmailLimiter],
+  setPasswordLimiter: [setPasswordIpLimiter],
   sendOtpLimiter: [sendOtpIpLimiter, sendOtpEmailLimiter],
   verifyOtpLimiter: [verifyOtpIpLimiter, verifyOtpEmailLimiter],
 };

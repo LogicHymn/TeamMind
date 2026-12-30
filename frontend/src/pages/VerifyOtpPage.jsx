@@ -51,10 +51,21 @@ export function VerifyOtpPage() {
 
     setVerifying(true);
     try {
-      await apiRequest("/api/auth/verify-otp", {
+      const data = await apiRequest("/api/auth/verify-otp", {
         method: "POST",
         body: { email: normalizedEmail, otp },
       });
+
+      if (data?.needsPassword) {
+        navigate("/set-password", {
+          replace: true,
+          state: {
+            email: normalizedEmail,
+            notice: "Email verified. Choose a password to finish setting up your account.",
+          },
+        });
+        return;
+      }
 
       if (user) {
         const refreshed = await refreshUser();
